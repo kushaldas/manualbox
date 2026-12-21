@@ -176,6 +176,7 @@ pub fn run() {
             update_vault,
             remove_vault,
             change_vault_secret,
+            retry_credential_change,
             unmount_all_vaults,
             save_all_vaults,
             list_drive_letters,

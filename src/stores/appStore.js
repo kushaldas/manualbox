@@ -105,7 +105,7 @@ export const useAppStore = defineStore('app', () => {
 		if (!vault || isBusy(vault)) throw new Error('Vault is unavailable or busy.')
 		pending.value[vaultId] = command
 		try {
-			await invoke(command, { vaultId, ...fields })
+			return await invoke(command, { vaultId, ...fields })
 		} finally {
 			// Creation and migration can succeed even if attaching the mount failed.
 			await refresh()
@@ -148,6 +148,7 @@ export const useAppStore = defineStore('app', () => {
 		createAndMount: (id, fields) => run(id, 'create_and_mount_vault', fields),
 		mountVault: (id, secret, forceTakeover) => run(id, 'mount_vault', { secret, forceTakeover }),
 		changeSecret: (id, fields) => run(id, 'change_vault_secret', fields),
+		retryCredentialChange: (id) => run(id, 'retry_credential_change'),
 		unmountVault: (id) => run(id, 'unmount_vault'),
 		saveVaultNow: (id) => run(id, 'save_vault_now'),
 		saveAll: () => runAll('save_all_vaults'),

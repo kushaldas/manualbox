@@ -71,6 +71,7 @@ struct VaultView {
     inspection: Inspection,
     mounted: bool,
     busy: bool,
+    credential_recovery: Option<String>,
     error: Option<String>,
 }
 
@@ -94,7 +95,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> Result<AppInfoResponse, Strin
     let vaults = configs
         .into_iter()
         .map(|config| {
-            let (mounted, busy) = state.status(&config.id);
+            let (mounted, busy, credential_recovery) = state.status(&config.id);
             let (inspection, error) = match crypto::inspect(Path::new(&config.vault_path)) {
                 Ok(i) if config.existing && matches!(i.status, "emptyDirectory" | "missing") => (
                     Inspection::new("unavailable"),
@@ -108,6 +109,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> Result<AppInfoResponse, Strin
                 inspection,
                 mounted,
                 busy,
+                credential_recovery,
                 error,
             }
         })
@@ -436,20 +438,42 @@ pub fn change_vault_secret(
             active.saver.change_secret(&current_secret, new)?;
         } else {
             state.reserve(c)?;
-            let (key, vfs, index, _lock) = unlock(&app, c, &current_secret, None, force_takeover)?;
-            let saver = VaultSaver::start(
+            let (key, vfs, index, lock) = unlock(&app, c, &current_secret, None, force_takeover)?;
+            let saver = VaultSaver::open(
                 Arc::new(RwLock::new(vfs)),
                 key,
                 index,
                 (&c.vault_path).into(),
                 None,
             )?;
-            saver.change_secret(&current_secret, new)?;
-            saver.shutdown()?;
+            state.change_unmounted_credential(c, saver, lock, &current_secret, new)?;
         }
-        state.log(&app, c, "success", "Changed the vault credential.");
+        state.log(&app, c, "success", "The new vault credential is active.");
         Ok(())
     })
+}
+
+/// Retry only the interrupted directory sync and index check. Repeating
+/// the original change would require guessing which credential now works.
+#[tauri::command(async)]
+pub fn retry_credential_change(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+) -> Result<String, String> {
+    let result = state.retry_credential_change(&vault_id);
+    state.changed(&app, &vault_id);
+    let (config, changed) = result?;
+    let (level, message) = if changed {
+        ("success", "The new vault credential is active.")
+    } else {
+        (
+            "warning",
+            "The change was not applied. The previous credential is still active.",
+        )
+    };
+    state.log(&app, &config, level, message);
+    Ok(message.into())
 }
 
 pub(crate) fn session_action(app: &AppHandle, id: &str, unmount: bool) -> Result<(), String> {

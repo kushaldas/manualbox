@@ -133,7 +133,15 @@ function mockIpc(bootstrapLogs) {
 				case 'change_vault_secret':
 					if (!args.forceTakeover) throw foreignLock
 					vault.authMode = args.newAuthMode
+					if (window.fixture.failSync) {
+						vault.credentialRecovery = 'The new credential is installed, but directory sync failed.'
+						throw vault.credentialRecovery
+					}
 					break
+				case 'retry_credential_change':
+					if (window.fixture.failSync) throw vault.credentialRecovery
+					vault.credentialRecovery = null
+					return 'The new vault credential is active.'
 				case 'update_vault':
 					Object.assign(vault, args)
 					break
@@ -235,6 +243,36 @@ test('live settings, generated-key confirmation and removal at minimum size', as
 	await click('Remove from List')
 	await click('Remove from List')
 	await page.getByText('No vaults', { exact: true }).waitFor()
+})
+
+test('credential recovery survives hidden forms and retries without secrets', async (t) => {
+	const { page, button, click } = await openWorkspace(t)
+	await click('Unmount All')
+	await page.evaluate(() => { window.fixture.failSync = true })
+	await click('Change Passphrase / Key')
+	await page.locator('#current-secret').fill('test-passphrase')
+	await page.locator('#new-passphrase').fill('replacement-passphrase')
+	await page.locator('#confirm-passphrase').fill('replacement-passphrase')
+	await click('Save Change')
+	await click('Take Over Lock')
+	await page.getByText(/new credential is installed/).waitFor()
+	assert.equal(await page.locator('#current-secret').count(), 0)
+	assert(!(await button('Unlock & Mount').isVisible()))
+	assert(!(await button('Change Passphrase / Key').isVisible()))
+	assert(await button('Settings').isDisabled())
+	await click('Retry Credential Recovery')
+	await page.evaluate(() => window.fixture.handlers['clear-secrets']())
+	await page.getByText(/keeping the vault locked/).waitFor()
+	await page.evaluate(() => { window.fixture.failSync = false })
+	await click('Retry Credential Recovery')
+	await page.getByText('The new vault credential is active.').waitFor()
+	assert(await button('Unlock & Mount').isVisible())
+	assert.equal(await page.locator('#secret-input').inputValue(), '')
+	assert.deepEqual(
+		await page.evaluate(() => window.fixture.calls
+			.filter((c) => c.command === 'retry_credential_change').map((c) => c.args)),
+		[{ vaultId: 'personal' }, { vaultId: 'personal' }]
+	)
 })
 
 test('prompt keyboard controls cannot approve when selecting duration, scope or Deny', async (t) => {

@@ -14,6 +14,7 @@ const secret = ref('')
 const setup = ref({})
 const owner = ref(null)
 const error = ref('')
+const recoveryResult = ref('')
 const busy = computed(() => store.isBusy(props.vault))
 const creating = computed(() => ['missing', 'emptyDirectory'].includes(props.vault.status))
 const canOpen = computed(() => ['mbx1', 'mbx2', 'recoveryRequired'].includes(props.vault.status))
@@ -43,16 +44,36 @@ function clearSecret() {
   secret.value = ''
 }
 
+function changeCredential() {
+  recoveryResult.value = ''
+  dialog.value = 'secret'
+}
+
 onBeforeUnmount(() => {
   clearSecret()
   setup.value = {}
 })
 
-watch([() => props.vault.mounted, () => props.vault.status, () => props.vault.authMode], () => {
-  clearSecret()
-  error.value = ''
-  setup.value = {}
-})
+watch(
+  [
+    () => props.vault.mounted,
+    () => props.vault.status,
+    () => props.vault.authMode,
+    () => props.vault.credentialRecovery
+  ],
+  () => {
+    clearSecret()
+    error.value = ''
+    recoveryResult.value = ''
+    setup.value = {}
+  }
+)
+
+async function retryCredentialChange() {
+  await act(async () => {
+    recoveryResult.value = await store.retryCredentialChange(props.vault.id)
+  })
+}
 
 async function act(action) {
   error.value = ''
@@ -88,7 +109,13 @@ function mount(forceTakeover) {
       <h1>{{ vault.name }}</h1>
       <p class="mono">{{ vault.vaultPath }}</p>
     </div>
-    <button class="btn" :disabled="busy || !!owner" @click="dialog = 'settings'">Settings</button>
+    <button
+      class="btn"
+      :disabled="busy || !!owner || !!vault.credentialRecovery"
+      @click="dialog = 'settings'"
+    >
+      Settings
+    </button>
   </header>
 
   <section class="vault-panel stack" :aria-busy="busy">
@@ -105,12 +132,25 @@ function mount(forceTakeover) {
         <span class="mono">{{ vault.mountPath }}</span>
       </div>
     </div>
-    <p v-if="!vault.mounted && hints[vault.status]" class="notice warning">
+    <p v-if="!vault.mounted && !vault.credentialRecovery && hints[vault.status]" class="notice warning">
       {{ hints[vault.status] }}
     </p>
-    <p v-if="error || vault.error" class="notice error" role="alert">{{ error || vault.error }}</p>
+    <p v-if="(error || vault.error) && !vault.credentialRecovery" class="notice error" role="alert">
+      {{ error || vault.error }}
+    </p>
+    <p v-if="recoveryResult" class="notice" role="status">{{ recoveryResult }}</p>
 
-    <div v-if="vault.mounted" class="actions">
+    <div v-if="vault.credentialRecovery" class="stack">
+      <p class="notice warning" role="alert">
+        {{ error || vault.credentialRecovery }}
+        ManualBox is keeping the vault locked. Keep both credentials, check the storage volume
+        and retry recovery.
+      </p>
+      <button class="btn primary" :disabled="busy" @click="retryCredentialChange">
+        Retry Credential Recovery
+      </button>
+    </div>
+    <div v-else-if="vault.mounted" class="actions">
       <button class="btn" :disabled="busy" @click="act(() => store.saveVaultNow(vault.id))">
         Save Now
       </button>
@@ -163,10 +203,10 @@ function mount(forceTakeover) {
         {{ vault.defaultTtlSecs }}s default</span
       >
       <button
-        v-if="vault.status === 'mbx2'"
+        v-if="vault.status === 'mbx2' && !vault.credentialRecovery"
         class="link"
         :disabled="busy || !!owner"
-        @click="dialog = 'secret'"
+        @click="changeCredential"
       >
         Change Passphrase / Key
       </button>

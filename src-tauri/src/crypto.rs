@@ -429,7 +429,18 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Fail on the command thread only, after the actual atomic replacement.
+    pub(crate) static FAIL_DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(remaining) = FAIL_DIR_SYNCS.get().checked_sub(1) {
+        FAIL_DIR_SYNCS.set(remaining);
+        return Err(io::Error::other("Injected directory sync failure"));
+    }
     #[cfg(unix)]
     fs::File::open(path)?.sync_all()?;
     #[cfg(not(unix))]

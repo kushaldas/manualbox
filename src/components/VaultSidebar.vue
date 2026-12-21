@@ -42,7 +42,8 @@ const canRunAll = computed(() => mounted.value > 0 && !store.vaults.some(store.i
           <span class="mono">{{ vault.mountPath }}</span>
           <span class="status" :class="{ mounted: vault.mounted }">
             {{ store.isBusy(vault) ? 'Working…' : vault.mounted ? 'Mounted' : 'Unmounted' }}
-            <span v-if="vault.status === 'mbx1'" class="badge">MBX1 upgrade</span>
+            <span v-if="vault.credentialRecovery" class="badge">Recovery needed</span>
+            <span v-else-if="vault.status === 'mbx1'" class="badge">MBX1 upgrade</span>
             <span
               v-else-if="
                 vault.error || ['unknown', 'unavailable', 'recoveryRequired'].includes(vault.status)

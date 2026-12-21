@@ -42,6 +42,23 @@ again. Rewrapping preserves the master key. Anyone with an old index
 and its credential can recover that same master key. If key disclosure
 is suspected, move the files to a newly created vault and review backups.
 
+### Recovering an unmounted credential change
+
+The index rename can succeed before the directory sync fails. Keep the
+vault lock and compare the file with the exact encrypted indexes while
+holding the saver writer guard. If the replacement is visible, retry the
+directory sync. A successful sync confirms the new credential. If the old
+index is still present, report that the previous credential remains active.
+
+If sync keeps failing, report that the new credential is installed and
+durability is uncertain. If the file cannot be read, matches neither
+index or has an unexpected redo journal, leave it untouched. In either
+case, keep the synchronous saver, lock and path reservation in memory.
+The vault remains unmounted. Block competing commands and normal app exit.
+The recovery action takes only the vault ID and repeats the check without
+rewrapping or replaying a journal. Keep both credentials until the result
+is confirmed. A forced process exit loses this in-memory recovery state.
+
 ### Ownership and cleanup
 
 | Owner | Lifetime and cleanup |
@@ -76,7 +93,10 @@ not overwrite a user's clipboard in the background.
 
 ## Verification
 
-Run the crypto and saver tests described in [development.md](../../development.md).
-The browser tests check form destruction on tray events and session changes.
+Run the crypto, saver and state tests described in [development.md](../../development.md).
+The state tests inject directory sync failures after index replacement
+and check both recovery outcomes and exclusion during a conflicting edit.
+The browser tests check form destruction on tray events and session changes
+and verify that retry sends only the vault ID.
 When adding a command, review its arguments, error paths, logging and
 worker captures for secret copies.

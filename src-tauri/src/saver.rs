@@ -1,4 +1,4 @@
-//! One saver owns all publication of a mounted vault's index.
+//! One saver owns all publication of a vault's index.
 //!
 //! Lock order for file I/O is batch (shared), inode, then short VFS accesses.
 //! The exclusive batch guard freezes file contents for a commit. Namespace-only
@@ -42,10 +42,23 @@ struct Publication {
     rev: u64,
 }
 
+enum Attempt {
+    Data(Publication),
+    Credential(Publication),
+}
+
 struct Writer {
     committed: Publication,
     // Preserve the exact encrypted candidate across ambiguous sync errors.
-    attempted: Option<Publication>,
+    attempted: Option<Attempt>,
+}
+
+impl Writer {
+    fn accept_attempt(&mut self) {
+        self.committed = match self.attempted.take().expect("publication was staged") {
+            Attempt::Data(next) | Attempt::Credential(next) => next,
+        };
+    }
 }
 
 type InodeLocks = Mutex<HashMap<u64, Weak<Mutex<()>>>>;
@@ -90,7 +103,9 @@ impl VaultSaver {
     /// Keep the exact encrypted index that produced the tree. Re-reading
     /// and accepting a different valid index here could lose a synced edit
     /// between unlock and mount. Never recreate a vanished index.
-    pub(crate) fn start(
+    /// Unmounted credential changes use this synchronous saver directly.
+    /// Only a live mount needs a worker for background saves.
+    pub(crate) fn open(
         vfs: Arc<RwLock<Vfs>>,
         key: Mbx2Key,
         index: Vec<u8>,
@@ -102,7 +117,7 @@ impl VaultSaver {
         }
         let blobs = BlobStore::new(&dir, key.clone()).map_err(message)?;
         let rev = vfs.read().unwrap().revision();
-        let saver = Arc::new(Self {
+        Ok(Arc::new(Self {
             vfs,
             blobs,
             dir,
@@ -114,7 +129,17 @@ impl VaultSaver {
             schedule: Arc::default(),
             worker: Mutex::default(),
             callback,
-        });
+        }))
+    }
+
+    pub(crate) fn start(
+        vfs: Arc<RwLock<Vfs>>,
+        key: Mbx2Key,
+        index: Vec<u8>,
+        dir: PathBuf,
+        callback: Option<SaveCallback>,
+    ) -> Result<Arc<Self>, String> {
+        let saver = Self::open(vfs, key, index, dir, callback)?;
         let weak = Arc::downgrade(&saver);
         let schedule = saver.schedule.clone();
         let handle = thread::Builder::new()
@@ -312,26 +337,45 @@ impl VaultSaver {
 
     /// A failed replace may have reached disk. Accept only the known old or
     /// attempted publication. Never silently overwrite a different synced index.
-    fn reconcile(&self, w: &mut Writer) -> Result<(), String> {
-        let Some(next) = &w.attempted else {
-            return Ok(());
+    /// Returns true only when the attempted index is now durable.
+    fn reconcile(&self, w: &mut Writer) -> Result<bool, String> {
+        let Some(attempt) = &w.attempted else {
+            return Ok(false);
         };
         let disk = bounded_read(&self.dir.join("vault.mbx"), MAX_INDEX).map_err(message)?;
-        let disk = self
-            .blobs
-            .recover_with(&w.committed.key, &disk, Some(&next.index))
-            .map_err(message)?
-            .unwrap_or(disk);
+        let (next, disk) = match attempt {
+            Attempt::Data(next) => {
+                let recovered = self
+                    .blobs
+                    .recover_with(&w.committed.key, &disk, Some(&next.index))
+                    .map_err(message)?;
+                (next, recovered.unwrap_or(disk))
+            }
+            Attempt::Credential(next) => {
+                // A rewrap never writes a redo journal. A new journal must
+                // belong to another writer and cannot be replayed here.
+                if self.dir.join("pending.mbx").try_exists().map_err(message)? {
+                    return Err("Unexpected journal during credential update.".into());
+                }
+                (next, disk)
+            }
+        };
         if disk == next.index {
-            sync_dir(&self.dir).map_err(message)?;
+            sync_dir(&self.dir).map_err(|e| match attempt {
+                Attempt::Credential(_) => {
+                    format!("The new credential is installed, but directory sync failed. {e}")
+                }
+                Attempt::Data(_) => message(e),
+            })?;
             self.vfs.write().unwrap().acknowledge(next.rev);
-            w.committed = w.attempted.take().unwrap();
+            w.accept_attempt();
+            Ok(true)
         } else if disk == w.committed.index {
             w.attempted = None;
+            Ok(false)
         } else {
-            return Err("Vault changed on disk during save. Preserving both versions.".into());
+            Err("Vault changed on disk during save. Preserving both versions.".into())
         }
-        Ok(())
     }
 
     fn publish(&self, w: &mut Writer, key: Mbx2Key, force: bool) -> Result<bool, String> {
@@ -345,15 +389,15 @@ impl VaultSaver {
         };
         let index = key.encrypt(&plain).map_err(message)?;
         drop(plain);
-        w.attempted = Some(Publication {
+        w.attempted = Some(Attempt::Data(Publication {
             key: key.clone(),
             index: index.clone(),
             rev,
-        });
+        }));
         self.blobs
             .commit(&key, &w.committed.index, index, retired)
             .map_err(message)?;
-        w.committed = w.attempted.take().unwrap();
+        w.accept_attempt();
         self.vfs.write().unwrap().acknowledge(rev);
         Ok(true)
     }
@@ -403,20 +447,46 @@ impl VaultSaver {
         let index = candidate.encrypt(&plain).map_err(message)?;
         drop(plain);
         let rev = writer.committed.rev;
-        writer.attempted = Some(Publication {
-            key: candidate,
-            index: index.clone(),
-            rev,
-        });
         if bounded_read(&self.dir.join("vault.mbx"), MAX_INDEX).map_err(message)?
             != writer.committed.index
             || self.dir.join("pending.mbx").try_exists().map_err(message)?
         {
             return Err("Vault changed during credential update".into());
         }
-        atomic_write_file(&self.dir.join("vault.mbx"), &index).map_err(message)?;
-        writer.committed = writer.attempted.take().unwrap();
+        writer.attempted = Some(Attempt::Credential(Publication {
+            key: candidate,
+            index: index.clone(),
+            rev,
+        }));
+        // A failed directory sync follows a successful rename. Resolve it
+        // under the same writer guard, before a worker can consume the result.
+        if let Err(error) = atomic_write_file(&self.dir.join("vault.mbx"), &index) {
+            return match self.reconcile(&mut writer)? {
+                true => Ok(()),
+                false => Err(format!("The previous credential is still active. {error}")),
+            };
+        }
+        writer.accept_attempt();
         Ok(())
+    }
+
+    /// Unmounted savers have no other writers or scheduled work. Their
+    /// owner must keep the saver and vault lock together until resolved.
+    pub(crate) fn credential_pending(&self) -> bool {
+        matches!(
+            self.writer.read().unwrap().attempted,
+            Some(Attempt::Credential(_))
+        )
+    }
+
+    /// Retry the existing publication without receiving credentials or
+    /// writing another index. True means the new credential is effective.
+    pub(crate) fn retry_credential_change(&self) -> Result<bool, String> {
+        let mut writer = self.writer.write().unwrap();
+        if !matches!(writer.attempted, Some(Attempt::Credential(_))) {
+            return Err("No credential change to recover.".into());
+        }
+        self.reconcile(&mut writer)
     }
 
     /// Call after detaching the backend. A failed flush leaves the worker
