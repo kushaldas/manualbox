@@ -335,7 +335,13 @@ impl VaultRegistry {
                 return Err("Vault storage paths cannot be changed in place.".into());
             }
             config.existing = previous.existing;
-            next.check_paths(&config)?;
+            config.validate_fields()?;
+            if previous.mount_path != config.mount_path
+                || std::mem::discriminant(&previous.mount_mode)
+                    != std::mem::discriminant(&config.mount_mode)
+            {
+                next.check_paths(&config)?;
+            }
             next.vaults[i] = config;
             Ok(())
         })
