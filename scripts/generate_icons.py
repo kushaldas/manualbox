@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate transparent-background PNG, ICO, and ICNS icons from SVG sources.
+"""Generate app and tray icons from SVG, or just the macOS icon from PNG.
 
 Usage:
     python3 scripts/generate_icons.py
+    python3 scripts/generate_icons.py --icns-from-png src/assets/icons/manualbox.png
 """
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import struct
 import subprocess
@@ -111,6 +113,24 @@ def build_icns(png_by_size: dict[int, bytes]) -> bytes:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--icns-from-png",
+        metavar="PNG",
+        help="Build only icon.icns from the given PNG using ImageMagick",
+    )
+    args = parser.parse_args()
+
+    if args.icns_from_png:
+        pngs = {}
+        for size in (16, 32, 64, 128, 256, 512, 1024):
+            pngs[size] = subprocess.check_output(
+                ["convert", args.icns_from_png, "-resize", f"{size}x{size}", "-strip", "PNG32:-"]
+            )
+        TAURI_ICONS.mkdir(parents=True, exist_ok=True)
+        (TAURI_ICONS / "icon.icns").write_bytes(build_icns(pngs))
+        return 0
+
     for src in (APP_SVG, TRAY_SVG):
         if not src.is_file():
             print(f"Missing SVG source: {src}", file=sys.stderr)

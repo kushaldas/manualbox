@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { useAppStore } from '../stores/appStore'
-import manualboxIcon from '../assets/icons/manualbox.svg'
+import manualboxIcon from '../assets/icons/manualbox.png'
 import TButton from '../components/TButton.vue'
 import MountPathPicker from '../components/MountPathPicker.vue'
 import KeyInput from '../components/KeyInput.vue'

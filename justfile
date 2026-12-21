@@ -40,9 +40,19 @@ clean-dist:
 clean-rust:
     rm -rf src-tauri/target
 
-# Generate transparent app and tray icons from SVG sources
+# Generate app icons from PNG source
 icons:
-    python3 scripts/generate_icons.py
+    #!/usr/bin/env bash
+    set -e
+    SRC="src/assets/icons/manualbox.png"
+    ICONS="src-tauri/icons"
+    convert -background transparent "$SRC" -resize 32x32 "PNG32:$ICONS/32x32.png"
+    convert -background transparent "$SRC" -resize 128x128 "PNG32:$ICONS/128x128.png"
+    convert -background transparent "$SRC" -resize 256x256 "PNG32:$ICONS/128x128@2x.png"
+    convert -background transparent "$SRC" -resize 512x512 "PNG32:$ICONS/icon.png"
+    convert -background transparent "$SRC" -define icon:auto-resize=256,128,64,48,32,16 "$ICONS/icon.ico"
+    python3 scripts/generate_icons.py --icns-from-png "$SRC"
+    echo "Icons generated in $ICONS/"
 
 # Build RPM package using Docker
 build-rpm base_image="fedora:43":
@@ -112,7 +122,7 @@ build-deb base_image="debian:13":
     docker cp "$CONTAINER_ID:/app/src-tauri/target/release/bundle/deb/." "$OUTPUT_DIR/"
     docker rm "$CONTAINER_ID"
 
-    distro_tag=$(echo "$DISTRO_NAME" | tr '-' '')
+    distro_tag=$(echo "$DISTRO_NAME" | tr -d '-')
     for f in "$OUTPUT_DIR"/*.deb; do
         [ -f "$f" ] || continue
         basename=$(basename "$f")
@@ -129,14 +139,14 @@ build-appimage: build-frontend prepare-prompt-bin
     pnpm tauri build --config src-tauri/tauri.bundle.conf.json --bundles appimage
 
 build-all-rpm:
-    just build-rpm fedora:43
-    just build-rpm fedora:42
+    just build-rpm fedora:45
+    just build-rpm fedora:44
 
 build-all-deb:
     just build-deb debian:13
-    just build-deb debian:12
-    just build-deb ubuntu:24.04
-    just build-deb ubuntu:22.04
+    just build-deb debian:sid
+    just build-deb ubuntu:25.10
+    just build-deb ubuntu:26.04
 
 # Collect all built Linux packages into dist/release/
 collect-release:
