@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import manualboxIcon from '../assets/icons/manualbox.png'
+import manualboxIcon from '../assets/icons/manualbox.svg'
 import checkIcon from '../assets/icons/check.png'
 import crossIcon from '../assets/icons/cross.png'
 import TButton from '../components/TButton.vue'
