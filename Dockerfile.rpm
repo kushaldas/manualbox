@@ -1,0 +1,50 @@
+# RPM build environment for ManualBox (Tauri 2)
+# Usage: docker build --build-arg BASE_IMAGE=fedora:43 -f Dockerfile.rpm -t manualbox-rpm .
+ARG BASE_IMAGE=fedora:43
+FROM ${BASE_IMAGE}
+
+ARG PKG_VERSION=""
+
+RUN dnf install -y \
+    rust cargo \
+    nodejs npm \
+    webkit2gtk4.1-devel \
+    openssl-devel \
+    curl \
+    wget \
+    file \
+    libappindicator-gtk3-devel \
+    librsvg2-devel \
+    gtk3-devel \
+    pango-devel \
+    gdk-pixbuf2-devel \
+    fuse3 \
+    rpm-build \
+    gcc gcc-c++ \
+    make \
+    pkgconf-pkg-config \
+    jq \
+    && dnf clean all
+
+RUN npm install -g pnpm
+
+ENV CI=true
+WORKDIR /app
+COPY . .
+
+ARG PKG_VERSION
+RUN if [ -n "$PKG_VERSION" ]; then \
+        echo "Setting package version to: $PKG_VERSION"; \
+        jq --arg v "$PKG_VERSION" '.version = $v' src-tauri/tauri.conf.json > tmp.json && \
+        mv tmp.json src-tauri/tauri.conf.json; \
+    fi
+
+RUN pnpm install
+RUN pnpm build
+RUN cd src-tauri && cargo build -p manualbox-prompt --release \
+    && HOST_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}') \
+    && mkdir -p binaries \
+    && cp target/release/manualbox-prompt "binaries/manualbox-prompt-${HOST_TRIPLE}"
+RUN pnpm tauri build --config src-tauri/tauri.bundle.conf.json --bundles rpm
+
+CMD ["ls", "-la", "src-tauri/target/release/bundle/rpm/"]

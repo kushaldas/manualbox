@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "prompt",
+  "description": "Maximally restricted capability for the isolated ManualBox access prompt binary",
+  "windows": ["prompt"],
+  "permissions": [
+    "core:default"
+  ]
+}
