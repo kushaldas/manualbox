@@ -30,6 +30,26 @@ or [WinFsp](https://winfsp.dev/rel/) on Windows. The desktop app and
    unmount one or unmount all. If saving fails, keep the app open, check
    disk space and storage availability, and retry.
 
+## Accessibility and desktop agents
+
+Screen readers and AI agents with desktop control can use the operating
+system's accessibility tree. Give a trusted tool the accessibility and
+keyboard permissions it needs. ManualBox has no separate agent API.
+
+- Select a vault in **Vaults**. Focus moves to its heading. Use Tab and
+  Shift+Tab to move between controls and Space to toggle options.
+- In **Add Vault**, enter paths directly and wait for the directory check.
+  If the desktop tool cannot set text directly, focus the field and type.
+- The **Allow file access?** window runs in a separate process. Check the
+  operation, vault, process, paths, duration and scope before choosing
+  **Allow**. Escape denies the request. Enter acts on the focused control.
+
+An agent with desktop control can reveal credentials, read generated keys
+and respond to approval prompts. Keep those actions under your control
+unless you intend to delegate them. Revealed passphrases and keys in
+password fields are masked again when focus leaves the field and its
+visibility button.
+
 ## Approvals
 
 The default grant covers one item for 30 seconds. Set a different default

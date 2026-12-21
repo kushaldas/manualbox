@@ -18,6 +18,9 @@ const copied = ref(false)
 const error = ref('')
 // Match Rust's chars().count() for passphrases containing non-BMP characters.
 const tooShort = computed(() => Array.from(passphrase.value).length < 8)
+const mismatch = computed(
+  () => Boolean(confirmPassphrase.value) && confirmPassphrase.value !== passphrase.value
+)
 
 // A late IPC result must not restore a key after leaving this form.
 let generation = 0
@@ -81,7 +84,7 @@ watch(
 </script>
 
 <template>
-  <div class="stack">
+  <div class="stack" :aria-busy="generating">
     <div class="segmented" role="group" aria-label="New credential">
       <button
         type="button"
@@ -108,6 +111,8 @@ watch(
           input-id="new-passphrase"
           label="New passphrase"
           placeholder="At least 8 characters"
+          described-by="passphrase-length"
+          :invalid="!!passphrase && tooShort"
           :disabled="disabled"
         />
         <KeyInput
@@ -115,12 +120,16 @@ watch(
           input-id="confirm-passphrase"
           label="Confirm passphrase"
           placeholder="Enter it again"
+          :described-by="mismatch ? 'passphrase-mismatch' : undefined"
+          :invalid="mismatch"
           :disabled="disabled"
         />
       </div>
-      <p v-if="passphrase && tooShort" class="hint">Use at least 8 characters.</p>
-      <p v-else-if="confirmPassphrase && confirmPassphrase !== passphrase" class="hint">
-        Passphrases do not match.
+      <p id="passphrase-length" :class="passphrase && tooShort ? 'hint' : 'sr-only'">
+        Use at least 8 characters.
+      </p>
+      <p :class="mismatch ? 'hint' : 'sr-only'" role="status">
+        <span v-if="mismatch" id="passphrase-mismatch">Passphrases do not match.</span>
       </p>
     </template>
 
@@ -135,11 +144,18 @@ watch(
           class="control mono"
           type="text"
           :value="generatedKey"
+          aria-describedby="clipboard-warning"
           readonly
           @focus="$event.target.select()"
         />
         <div class="line">
-          <button type="button" class="btn" :disabled="disabled || !generatedKey" @click="copyKey">
+          <button
+            type="button"
+            class="btn"
+            :disabled="disabled || !generatedKey"
+            aria-describedby="clipboard-warning"
+            @click="copyKey"
+          >
             {{ copied ? 'Copied' : 'Copy' }}
           </button>
           <button type="button" class="btn" :disabled="disabled || generating" @click="regenerate">
@@ -147,9 +163,17 @@ watch(
           </button>
         </div>
       </div>
-      <p class="hint">Copying may leave the key in your clipboard history.</p>
+      <p id="clipboard-warning" class="hint">
+        Copying may leave the key in your clipboard history.
+      </p>
+      <p class="sr-only" role="status">{{ copied ? 'Key copied.' : '' }}</p>
       <label class="check">
-        <input v-model="keySavedAck" type="checkbox" :disabled="disabled || !generatedKey" />
+        <input
+          v-model="keySavedAck"
+          type="checkbox"
+          required
+          :disabled="disabled || !generatedKey"
+        />
         I saved this key securely. It cannot be recovered if lost.
       </label>
     </template>

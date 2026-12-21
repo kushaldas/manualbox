@@ -10,7 +10,7 @@ const canRunAll = computed(() => mounted.value > 0 && !store.vaults.some(store.i
 </script>
 
 <template>
-  <aside class="sidebar">
+  <aside class="sidebar" aria-label="Vault management">
     <div class="brand"><img :src="logo" width="38" height="38" alt="" /> ManualBox</div>
     <button class="add" @click="$emit('add')"><span aria-hidden="true">+</span> Add Vault</button>
     <div class="nav-title">
@@ -56,7 +56,7 @@ const canRunAll = computed(() => mounted.value > 0 && !store.vaults.some(store.i
       </button>
     </nav>
     <footer>
-      <span>{{ mounted }} of {{ store.vaults.length }} mounted</span>
+      <span role="status">{{ mounted }} of {{ store.vaults.length }} mounted</span>
       <div v-if="mounted" class="line">
         <button :disabled="!canRunAll" @click="$emit('save-all')">Save All</button>
         <button :disabled="!canRunAll" @click="$emit('unmount-all')">Unmount All</button>

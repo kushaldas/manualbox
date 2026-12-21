@@ -1,9 +1,9 @@
 <script setup>
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import eyeVisible from '../assets/icons/eye_visible.svg'
 import eyeHidden from '../assets/icons/eye_hidden.svg'
 
-defineProps({
+const props = defineProps({
   modelValue: {
     type: String,
     default: ''
@@ -27,14 +27,37 @@ defineProps({
   monospace: {
     type: Boolean,
     default: false
-  }
+  },
+  describedBy: String,
+  invalid: Boolean,
+  autofocus: Boolean
 })
 
 defineEmits(['update:modelValue'])
 
 const visible = ref(false)
 const input = ref(null)
+defineExpose({ focus: () => input.value?.focus() })
+
+function mask() {
+  visible.value = false
+}
+
+function onFocusOut(event) {
+  if (!event.currentTarget.contains(event.relatedTarget)) mask()
+}
+
+function toggleVisibility(event) {
+  // Some WebViews activate a button without focusing it. Keep the toggle
+  // inside the focus boundary so leaving the field always masks it again.
+  event.currentTarget.focus()
+  visible.value = !visible.value
+}
+
+watch(() => props.disabled, mask)
+onMounted(() => window.addEventListener('blur', mask))
 onBeforeUnmount(() => {
+  window.removeEventListener('blur', mask)
   if (input.value) input.value.value = ''
 })
 </script>
@@ -42,7 +65,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="field">
     <label :for="inputId" class="field-label">{{ label }}</label>
-    <div class="input-wrapper">
+    <div class="input-wrapper" @focusout="onFocusOut">
       <input
         ref="input"
         :id="inputId"
@@ -50,6 +73,10 @@ onBeforeUnmount(() => {
         :value="modelValue"
         :placeholder="placeholder"
         :disabled="disabled"
+        :autofocus="autofocus"
+        :aria-describedby="describedBy"
+        :aria-invalid="invalid || undefined"
+        required
         :class="['text-input', { mono: monospace }]"
         autocomplete="off"
         spellcheck="false"
@@ -61,9 +88,12 @@ onBeforeUnmount(() => {
         type="button"
         class="eye-btn"
         :disabled="disabled"
-        :aria-label="visible ? 'Hide secret' : 'Show secret'"
+        :aria-label="`Show value for ${label}`"
+        :aria-controls="inputId"
+        :aria-pressed="visible"
         :title="visible ? 'Hide' : 'Show'"
-        @click="visible = !visible"
+        @mousedown.prevent
+        @click="toggleVisibility"
       >
         <img :src="visible ? eyeHidden : eyeVisible" alt="" class="eye-icon" />
       </button>
@@ -94,7 +124,7 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 40px;
   padding: 0 42px 0 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-input-border);
   border-radius: var(--input-radius);
   background: #ffffff;
   color: var(--color-text);
