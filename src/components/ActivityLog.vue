@@ -1,37 +1,54 @@
 <script setup>
-import { nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useAppStore } from '../stores/appStore'
 
-const props = defineProps({
-  logs: {
-    type: Array,
-    default: () => []
-  }
-})
-
+const store = useAppStore()
 const container = ref(null)
+const logs = computed(() =>
+  store.logFilter === 'all'
+    ? store.logs
+    : store.logs.filter((entry) => entry.vaultId === store.selectedVaultId)
+)
 
 watch(
-  () => props.logs.length,
-  async () => {
-    await nextTick()
-    if (container.value) {
-      container.value.scrollTop = container.value.scrollHeight
-    }
-  }
+  () => logs.value.at(-1),
+  () => {
+    if (container.value) container.value.scrollTop = container.value.scrollHeight
+  },
+  { flush: 'post' }
 )
 </script>
 
 <template>
   <section class="log-panel" aria-label="Activity log">
-    <div class="log-header">Activity &amp; Access Log</div>
-    <div ref="container" class="log-scroll">
-      <div v-if="logs.length === 0" class="log-empty">
-        Ready. Mount your encrypted vault to monitor and approve file access requests.
+    <div class="log-header">
+      <h2>Activity</h2>
+      <div class="segmented" role="group" aria-label="Filter activity">
+        <button
+          type="button"
+          :aria-pressed="store.logFilter === 'all'"
+          @click="store.logFilter = 'all'"
+        >
+          All vaults
+        </button>
+        <button
+          type="button"
+          :aria-pressed="store.logFilter === 'selected'"
+          @click="store.logFilter = 'selected'"
+        >
+          Selected vault
+        </button>
       </div>
-      <div v-for="(entry, idx) in logs" :key="idx" class="log-line">
-        <span class="log-time mono">{{ entry.timestamp }}</span>
-        <span class="log-dot" :class="`dot--${entry.level}`"></span>
-        <span class="log-msg" :class="`msg--${entry.level}`">{{ entry.message }}</span>
+    </div>
+    <div ref="container" class="log-scroll" tabindex="0" role="log">
+      <div v-if="!logs.length" class="log-empty">
+        Mounts, saves and access requests will appear here.
+      </div>
+      <div v-for="entry in logs" :key="entry.id" class="log-line">
+        <time class="mono">{{ entry.timestamp }}</time>
+        <span class="level" :class="entry.level" :aria-label="entry.level" role="img"></span>
+        <strong :title="entry.vaultName">{{ entry.vaultName || 'ManualBox' }}</strong>
+        <span>{{ entry.message }}</span>
       </div>
     </div>
   </section>
@@ -40,83 +57,64 @@ watch(
 <style scoped>
 .log-panel {
   flex: 1;
-  min-height: 120px;
+  min-height: 150px;
   display: flex;
   flex-direction: column;
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--card-radius);
-  overflow: hidden;
 }
-
 .log-header {
-  padding: 8px 14px;
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--color-text-light);
-  background: #f1f5f9;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.log-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px 14px;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 13px;
-}
-
-.log-empty {
-  color: var(--color-text-light);
-  font-style: italic;
-}
-
-.log-line {
-  display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  margin-bottom: 10px;
 }
-
-.log-time {
+.log-scroll {
+  background: white;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  flex: 1;
+  overflow: auto;
+  font-size: 13px;
+  padding: 0 15px;
+}
+.log-empty {
+  display: grid;
+  place-items: center;
+  min-height: 100%;
   color: var(--color-text-light);
+}
+.log-line {
+  display: grid;
+  grid-template-columns: auto 7px minmax(104px, 18%) 1fr;
+  gap: 10px;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.log-line + .log-line {
+  border-top: 1px solid #e8edf2;
+}
+time {
   font-size: 12px;
-  flex-shrink: 0;
+  color: var(--color-text-light);
 }
-
-.log-dot {
-  width: 8px;
-  height: 8px;
+strong {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.level {
   border-radius: 50%;
-  flex-shrink: 0;
-  transform: translateY(-1px);
-}
-
-.dot--info {
+  height: 7px;
+  margin-top: 5px;
   background: var(--color-primary);
 }
-.dot--success {
-  background: var(--color-success);
+.success {
+  background: #16835d;
 }
-.dot--warning {
+.warning {
   background: var(--color-orange);
 }
-.dot--error {
+.error {
   background: var(--color-error);
-}
-
-.log-msg {
-  word-break: break-word;
-}
-.msg--error {
-  color: var(--color-error);
-  font-weight: 500;
-}
-.msg--warning {
-  color: var(--color-orange);
-  font-weight: 500;
 }
 </style>

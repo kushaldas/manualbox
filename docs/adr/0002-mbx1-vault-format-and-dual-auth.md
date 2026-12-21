@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Historical MBX1 format. [ADR 0006](0006-mbx2-chunked-disk-vault-and-multi-mount.md) defines new vaults and [ADR 0009](0009-mbx1-migration.md) documents migration.
 
 ## Date
 

@@ -1,3 +1,8 @@
+//! Platform selection and ownership of a single mounted filesystem.
+//! Drivers translate native callbacks. Shared operations enforce the
+//! prompt and revalidation rules documented in ADR 0007.
+mod operations;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -134,3 +139,6 @@ pub fn mount_vfs(
             .map(MountedHandle::Windows)
     }
 }
+
+#[cfg(test)]
+mod tests;

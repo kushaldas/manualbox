@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR 0006](0006-mbx2-chunked-disk-vault-and-multi-mount.md) updates the storage and session model.
 
 ## Date
 

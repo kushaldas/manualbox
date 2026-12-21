@@ -1,65 +1,90 @@
+//! ManualBox desktop shell. See development.md for the request path and ADRs.
 pub mod access;
 pub mod backend;
+pub mod blob_store;
 pub mod commands;
 pub mod crypto;
+pub mod migration;
 pub mod process;
 pub mod prompt;
+pub mod registry;
 pub mod saver;
 pub mod state;
+pub mod vault_lock;
 pub mod vfs;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
-use commands::{
-    create_and_mount_vault, generate_new_key, get_app_info, list_drive_letters, mount_vault,
-    save_vault_now, unmount_vault,
-};
+use commands::*;
 use prompt::PromptManager;
 use state::AppState;
 
 const TRAY_ID: &str = "manualbox-tray";
 
-fn build_tray_menu(
-    app: &AppHandle,
-    mounted: bool,
-    mount_path: Option<&str>,
-) -> tauri::Result<Menu<tauri::Wry>> {
-    let status_label = match (mounted, mount_path) {
-        (true, Some(path)) => format!("Mounted: {path}"),
-        (true, None) => "Mounted".to_string(),
-        (false, _) => "Status: Unmounted".to_string(),
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let mounts = app.state::<AppState>().mounted();
+    let menu = Menu::new(app)?;
+    let item = |id: &str, label: &str, enabled: bool| -> tauri::Result<()> {
+        menu.append(&MenuItem::with_id(app, id, label, enabled, None::<&str>)?)
     };
-
-    let toggle = MenuItem::with_id(app, "toggle", "Show / Hide ManualBox", true, None::<&str>)?;
-    let status = MenuItem::with_id(app, "status", status_label, false, None::<&str>)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let save = MenuItem::with_id(app, "save", "Save Vault Now", mounted, None::<&str>)?;
-    let unmount = MenuItem::with_id(app, "unmount", "Unmount", mounted, None::<&str>)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
-
-    Menu::with_items(app, &[&toggle, &status, &sep1, &save, &unmount, &sep2, &quit])
+    item("toggle", "Show / Hide ManualBox", true)?;
+    let status = match mounts.len() {
+        0 => "No vaults mounted".into(),
+        1 => "1 vault mounted".into(),
+        n => format!("{n} vaults mounted"),
+    };
+    item("status", &status, false)?;
+    if !mounts.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        for (id, name, path) in mounts {
+            item(
+                &format!("unmount:{id}"),
+                &format!("Unmount {name} ({path})"),
+                true,
+            )?;
+        }
+        item("save", "Save All Vaults Now", true)?;
+        item("unmount", "Unmount All", true)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    item("quit", "Exit", true)?;
+    Ok(menu)
 }
 
-pub fn refresh_tray_menu(app: &AppHandle, mounted: bool, mount_path: Option<&str>) {
+pub fn refresh_tray_menu(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_tray_menu(app, mounted, mount_path) {
+        if let Ok(menu) = build_tray_menu(app) {
             let _ = tray.set_menu(Some(menu));
         }
-        let tip = match (mounted, mount_path) {
-            (true, Some(p)) => format!("ManualBox — Mounted at {p}"),
-            _ => "ManualBox — Unmounted".to_string(),
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let count = app.state::<AppState>().mounted().len();
+        let _ = tray.set_tooltip(Some(format!("ManualBox — {count} mounted")));
     }
+}
+
+fn tray_action(app: AppHandle, action: String) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = match action.strip_prefix("unmount:") {
+            Some(id) => session_action(&app, id, true),
+            None => all(&app, action == "unmount"),
+        };
+        if let Err(e) = result {
+            let _ = app
+                .notification()
+                .builder()
+                .title("ManualBox")
+                .body(e)
+                .show();
+        }
+    });
 }
 
 fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
+            let _ = app.emit("clear-secrets", ());
             let _ = win.hide();
         } else {
             let _ = win.show();
@@ -79,10 +104,10 @@ pub fn run() {
         .setup(|app| {
             let app_handle = app.handle().clone();
             let state = app.state::<AppState>();
-            state.set_prompt_manager(PromptManager::new(app_handle.clone()));
+            let _ = state.prompt_manager.set(PromptManager::new(app_handle.clone()));
 
             let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/trayicon.png"))?;
-            let menu = build_tray_menu(&app_handle, false, None)?;
+            let menu = build_tray_menu(&app_handle)?;
 
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon)
@@ -90,28 +115,8 @@ pub fn run() {
                 .tooltip("ManualBox — Unmounted")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => toggle_main_window(app),
-                    "save" => {
-                        let st = app.state::<AppState>();
-                        let saver = st.session.lock().unwrap().as_ref().map(|s| s.saver.clone());
-                        if let Some(saver) = saver {
-                            match saver.flush_now() {
-                                Ok(true) => st.push_log(app, "success", "Encrypted vault saved to disk."),
-                                Ok(false) => st.push_log(app, "info", "Vault is already up to date on disk."),
-                                Err(e) => st.push_log(app, "error", e),
-                            }
-                        }
-                    }
-                    "unmount" => {
-                        let st = app.state::<AppState>();
-                        if let Err(err) = st.unmount_active(app) {
-                            let _ = app
-                                .notification()
-                                .builder()
-                                .title("ManualBox")
-                                .body(err)
-                                .show();
-                        }
-                    }
+                    "save" | "unmount" => tray_action(app.clone(), event.id.as_ref().to_string()),
+                    id if id.starts_with("unmount:") => tray_action(app.clone(), id.into()),
                     "quit" => {
                         let st = app.state::<AppState>();
                         if st.is_mounted() {
@@ -119,7 +124,7 @@ pub fn run() {
                                 .notification()
                                 .builder()
                                 .title("ManualBox")
-                                .body("Please unmount first and then exit.")
+                                .body("Please finish all vault operations and unmount before exiting.")
                                 .show();
                             if let Some(win) = app.get_webview_window("main") {
                                 let _ = win.show();
@@ -152,6 +157,7 @@ pub fn run() {
                     let st = app.state::<AppState>();
                     if st.is_mounted() {
                         api.prevent_close();
+                        let _ = app.emit("clear-secrets", ());
                         let _ = window.hide();
                         let _ = app
                             .notification()
@@ -165,6 +171,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            inspect_vault_path,
+            add_vault,
+            update_vault,
+            remove_vault,
+            change_vault_secret,
+            retry_credential_change,
+            unmount_all_vaults,
+            save_all_vaults,
             list_drive_letters,
             generate_new_key,
             create_and_mount_vault,
@@ -172,6 +186,19 @@ pub fn run() {
             unmount_vault,
             save_vault_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // The native application menu can request exit independently
+            // of the tray and main window (for example Cmd+Q on macOS).
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if app.state::<AppState>().is_mounted() {
+                    api.prevent_exit();
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            }
+        });
 }

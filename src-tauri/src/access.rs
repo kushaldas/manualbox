@@ -1,43 +1,161 @@
+//! One access controller per mount. Approval is deliberately separate from
+//! admission to I/O so prompts never block policy updates or unmount.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
-
-use crate::process::lookup_process;
+use crate::process::ProcessInfo;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessOp {
+    Read,
+    Create,
+    Write,
+    Delete,
+    Rename,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Group {
+    Read,
+    Mutate,
+    Delete,
+}
+impl AccessOp {
+    fn group(self) -> Group {
+        match self {
+            Self::Read => Group::Read,
+            Self::Delete => Group::Delete,
+            Self::Create | Self::Write | Self::Rename => Group::Mutate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalScope {
+    SingleTarget,
+    VaultProcess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptDecision {
+    pub allow: bool,
+    pub ttl: Option<Duration>,
+    pub scope: ApprovalScope,
+}
+impl PromptDecision {
+    pub const DENY: Self = Self {
+        allow: false,
+        ttl: None,
+        scope: ApprovalScope::SingleTarget,
+    };
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptRequest {
     pub id: u64,
+    pub vault_id: String,
+    pub vault_name: String,
+    pub operation: AccessOp,
     pub display_path: String,
+    pub target_path: Option<String>,
     pub process_name: String,
-    pub exe_path: Option<String>,
+    pub exe_path: String,
     pub pid: u32,
+    pub default_ttl_secs: u64,
+    #[serde(skip)]
+    pub generation: u64,
+    // Shared by requests issued under one instance of the mount policy.
+    #[serde(skip)]
+    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AccessAuditEvent {
+    pub operation: AccessOp,
     pub display_path: String,
     pub process_name: String,
     pub pid: u32,
     pub allowed: bool,
     pub cached: bool,
 }
-
 pub type AuditCallback = Arc<dyn Fn(AccessAuditEvent) + Send + Sync>;
 
-/// Trait abstracting the interactive user prompt so tests can plug in mock approvers.
 pub trait AccessPrompter: Send + Sync {
-    fn request_approval(&self, req: PromptRequest) -> bool;
+    fn request_approval(&self, req: PromptRequest) -> PromptDecision;
+    fn cancel_for_vault(&self, _vault_id: &str, _generation: u64) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Entry {
+    pub parent: u64,
+    pub name: String,
+    pub ino: Option<u64>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Target {
+    File(u64),
+    Entry(Entry),
+    Rename(Entry, Entry),
+}
+
+impl Target {
+    /// Match Windows lookup semantics without changing either displayed
+    /// spelling or the name eventually written to the directory.
+    fn cache_key(self) -> Self {
+        #[cfg(windows)]
+        {
+            fn folded(mut entry: Entry) -> Entry {
+                entry.name = entry.name.to_lowercase();
+                entry.path = entry.path.to_lowercase();
+                entry
+            }
+            match self {
+                Self::Entry(entry) => Self::Entry(folded(entry)),
+                Self::Rename(from, to) => Self::Rename(folded(from), folded(to)),
+                file => file,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self
+        }
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    targets: HashMap<(ProcessInfo, AccessOp, Target), (Instant, bool)>,
+    vault: HashMap<(ProcessInfo, Group), Instant>,
+}
+
+pub(crate) struct Policy {
+    name: String,
+    ttl: Duration,
+    trap_mutations: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+pub(crate) struct Grant {
+    process: ProcessInfo,
+    expires: Instant,
+    cancelled: Arc<AtomicBool>,
 }
 
 pub struct AccessController {
-    ttl: Duration,
-    cache: Mutex<HashMap<(u64, u32), (Instant, bool)>>,
+    vault_id: String,
+    generation: u64,
+    policy: RwLock<Policy>,
+    cache: Mutex<Cache>,
     prompter: Arc<dyn AccessPrompter>,
     audit_cb: Option<AuditCallback>,
     next_id: AtomicU64,
@@ -45,114 +163,283 @@ pub struct AccessController {
 
 impl AccessController {
     pub fn new(
+        vault_id: String,
+        name: String,
+        generation: u64,
         ttl: Duration,
+        trap_mutations: bool,
         prompter: Arc<dyn AccessPrompter>,
         audit_cb: Option<AuditCallback>,
     ) -> Self {
         Self {
-            ttl,
-            cache: Mutex::new(HashMap::new()),
+            vault_id,
+            generation,
             prompter,
             audit_cb,
+            policy: RwLock::new(Policy {
+                name,
+                ttl,
+                trap_mutations,
+                cancelled: Arc::default(),
+            }),
+            cache: Mutex::default(),
             next_id: AtomicU64::new(1),
         }
     }
 
-    /// Authorize an access by `pid` to `ino` (`display_path`).
-    /// Must be called WITHOUT holding any VFS lock!
-    pub fn authorize(&self, ino: u64, display_path: String, pid: u32) -> bool {
-        let Some(proc_info) = lookup_process(pid) else {
-            return false;
+    fn invalidate(&self, policy: &Policy) {
+        policy.cancelled.store(true, Ordering::Release);
+        self.prompter
+            .cancel_for_vault(&self.vault_id, self.generation);
+        *self.cache.lock().unwrap() = Cache::default();
+    }
+
+    pub fn set_policy(&self, name: String, ttl: Duration, trap_mutations: bool) {
+        let mut policy = self.policy.write().unwrap();
+        let closed = policy.cancelled.load(Ordering::Acquire);
+        self.invalidate(&policy);
+        *policy = Policy {
+            name,
+            ttl,
+            trap_mutations,
+            cancelled: Arc::new(AtomicBool::new(closed)),
         };
+    }
 
-        let cache_key = (ino, pid);
-        let now = Instant::now();
+    /// Drain admitted I/O before flushing. Outstanding prompts hold no guard.
+    #[expect(
+        clippy::readonly_write_lock,
+        reason = "Wait for all in-flight operations to release their read guards"
+    )]
+    pub fn close(&self) {
+        let policy = self.policy.write().unwrap();
+        self.invalidate(&policy);
+    }
 
+    /// A failed pre-unmount flush can keep the mount running. A fresh token
+    /// ensures delayed responses from before the failed flush stay invalid.
+    pub fn resume(&self) {
+        self.policy.write().unwrap().cancelled = Arc::default();
+    }
+
+    // Keep this shared guard for the duration of a callback's actual I/O.
+    // Unmount and policy changes take the exclusive side, never during a prompt.
+    pub(crate) fn enter(&self, grants: &[Grant]) -> Option<RwLockReadGuard<'_, Policy>> {
+        let policy = self.policy.read().unwrap();
+        if policy.cancelled.load(Ordering::Acquire)
+            || grants.iter().any(|g| {
+                g.cancelled.load(Ordering::Acquire)
+                    || !g.process.is_current()
+                    || Instant::now() >= g.expires
+            })
         {
-            let cache = self.cache.lock().unwrap();
-            if let Some(&(ts, allowed)) = cache.get(&cache_key) {
-                if now.duration_since(ts) < self.ttl {
-                    return allowed;
-                }
-            }
+            return None;
         }
+        Some(policy)
+    }
 
-        let req = PromptRequest {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            display_path: display_path.clone(),
-            process_name: proc_info.name.clone(),
-            exe_path: proc_info.exe_path,
-            pid,
+    /// Decide whether to proceed, but leave final admission to enter(). The
+    /// display callback runs only on a cache miss. Its lock must be released
+    /// before the prompt is queued, even if another thread changes the policy.
+    pub(crate) fn authorize(
+        &self,
+        process: &ProcessInfo,
+        op: AccessOp,
+        target: Target,
+        display_path: impl FnOnce() -> Option<String>,
+    ) -> Option<Grant> {
+        if !process.is_current() {
+            return None;
+        }
+        let policy = self.policy.read().unwrap();
+        if policy.cancelled.load(Ordering::Acquire) || !(1..=86400).contains(&policy.ttl.as_secs())
+        {
+            return None;
+        }
+        let grant = |expires| Grant {
+            process: process.clone(),
+            expires,
+            cancelled: policy.cancelled.clone(),
         };
-
-        let allowed = self.prompter.request_approval(req);
-
+        let now = Instant::now();
+        if !policy.trap_mutations && op != AccessOp::Read {
+            return Some(grant(now + policy.ttl));
+        }
+        let target_path = match &target {
+            Target::Rename(_, dest) => Some(dest.path.clone()),
+            _ => None,
+        };
+        // A specific denial takes priority over a broader grant.
+        let key = (process.clone(), op, target.cache_key());
+        let scope_key = (process.clone(), op.group());
         {
             let mut cache = self.cache.lock().unwrap();
-            cache.insert(cache_key, (Instant::now(), allowed));
+            if let Some(&(expires, allowed)) = cache.targets.get(&key) {
+                if expires > now {
+                    return allowed.then(|| grant(expires));
+                }
+            }
+            if let Some(&expires) = cache.vault.get(&scope_key) {
+                if expires > now {
+                    return Some(grant(expires));
+                }
+            }
+            // Prune on misses only so large sequential copies stay cheap.
+            cache.targets.retain(|_, (expires, _)| *expires > now);
+            cache.vault.retain(|_, expires| *expires > now);
         }
+        let display_path = display_path()?;
+        let req = PromptRequest {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            vault_id: self.vault_id.clone(),
+            vault_name: policy.name.clone(),
+            generation: self.generation,
+            cancelled: policy.cancelled.clone(),
+            operation: op,
+            display_path: display_path.clone(),
+            target_path,
+            process_name: process.name(),
+            pid: process.pid,
+            exe_path: process.exe_path.to_string_lossy().into_owned(),
+            default_ttl_secs: policy.ttl.as_secs(),
+        };
+        let cancelled = policy.cancelled.clone();
+        drop(policy);
 
+        let decision = self.prompter.request_approval(req);
+        let policy = self.policy.read().unwrap();
+        if cancelled.load(Ordering::Acquire) || !process.is_current() {
+            return None;
+        }
+        let ttl = decision.ttl.unwrap_or(policy.ttl);
+        let allowed = decision.allow
+            && decision.ttl.is_some()
+            && [
+                policy.ttl,
+                Duration::from_secs(600),
+                Duration::from_secs(3600),
+            ]
+            .contains(&ttl);
+        // A denial suppresses prompt storms only for the requested target.
+        let duration = if allowed {
+            ttl
+        } else {
+            policy.ttl.min(DEFAULT_CACHE_TTL)
+        };
+        let expires = Instant::now() + duration;
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if allowed && decision.scope == ApprovalScope::VaultProcess {
+                cache.vault.insert(scope_key, expires);
+            } else {
+                cache.targets.insert(key, (expires, allowed));
+            }
+        }
+        drop(policy);
         if let Some(cb) = &self.audit_cb {
             cb(AccessAuditEvent {
+                operation: op,
                 display_path,
-                process_name: proc_info.name,
-                pid,
+                process_name: process.name(),
+                pid: process.pid,
                 allowed,
                 cached: false,
             });
         }
-
-        allowed
+        allowed.then(|| Grant {
+            process: process.clone(),
+            expires,
+            cancelled,
+        })
     }
 
-    pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().clear();
+    /// Called only from the successful regular-file create path under enter().
+    pub(crate) fn grant_created_write(&self, ino: u64, grant: &Grant) {
+        self.cache.lock().unwrap().targets.insert(
+            (grant.process.clone(), AccessOp::Write, Target::File(ino)),
+            (grant.expires, true),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use crate::process::lookup_process;
+    use std::collections::VecDeque;
+    use AccessOp::*;
+    use ApprovalScope::*;
 
-    struct CountingPrompter {
-        allow: bool,
-        calls: AtomicUsize,
+    struct Planned(Mutex<VecDeque<PromptDecision>>);
+    impl AccessPrompter for Planned {
+        fn request_approval(&self, _: PromptRequest) -> PromptDecision {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected prompt")
+        }
     }
-
-    impl AccessPrompter for CountingPrompter {
-        fn request_approval(&self, _req: PromptRequest) -> bool {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.allow
+    fn controller(replies: Vec<PromptDecision>) -> AccessController {
+        AccessController::new(
+            "vault".into(),
+            "Vault".into(),
+            1,
+            DEFAULT_CACHE_TTL,
+            true,
+            Arc::new(Planned(Mutex::new(replies.into()))),
+            None,
+        )
+    }
+    fn allow(ttl: u64, scope: ApprovalScope) -> PromptDecision {
+        PromptDecision {
+            allow: true,
+            ttl: Some(Duration::from_secs(ttl)),
+            scope,
         }
     }
 
     #[test]
-    fn caches_decision_until_ttl_expires() {
-        let prompter = Arc::new(CountingPrompter {
-            allow: true,
-            calls: AtomicUsize::new(0),
-        });
-        let ctrl = AccessController::new(Duration::from_millis(120), prompter.clone(), None);
-        let pid = std::process::id();
-
-        assert!(ctrl.authorize(2, "/mnt/a.txt".into(), pid));
-        assert!(ctrl.authorize(2, "/mnt/a.txt".into(), pid));
-        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
-
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(ctrl.authorize(2, "/mnt/a.txt".into(), pid));
-        assert_eq!(prompter.calls.load(Ordering::SeqCst), 2);
+    fn separate_groups_and_target_denial_precedence() {
+        let c = controller(vec![
+            PromptDecision::DENY,
+            allow(600, VaultProcess),
+            allow(3600, VaultProcess),
+            PromptDecision::DENY,
+        ]);
+        let p = lookup_process(std::process::id()).unwrap();
+        let ask = |op, ino| c.authorize(&p, op, Target::File(ino), || Some("test".into()));
+        assert!(ask(Read, 1).is_none());
+        let grant = ask(Read, 2).unwrap();
+        assert_eq!(ask(Read, 3).unwrap().expires, grant.expires);
+        assert!(ask(Read, 1).is_none());
+        let create = ask(Create, 4).unwrap();
+        assert_eq!(ask(Write, 2).unwrap().expires, create.expires);
+        assert_eq!(ask(Rename, 1).unwrap().expires, create.expires);
+        assert!(ask(Delete, 3).is_none());
+        c.set_policy("name".into(), DEFAULT_CACHE_TTL, false);
+        assert!(c.enter(&[grant]).is_none());
+        assert!(ask(Delete, 3).is_some());
+        c.close();
+        assert!(ask(Delete, 3).is_none());
     }
 
     #[test]
-    fn denies_missing_process() {
-        let prompter = Arc::new(CountingPrompter {
-            allow: true,
-            calls: AtomicUsize::new(0),
-        });
-        let ctrl = AccessController::new(DEFAULT_CACHE_TTL, prompter.clone(), None);
-        assert!(!ctrl.authorize(2, "/mnt/a.txt".into(), 0));
-        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    fn creation_reuses_remaining_deadline_and_expiry_reprompts() {
+        let c = controller(vec![allow(30, SingleTarget), PromptDecision::DENY]);
+        let p = lookup_process(std::process::id()).unwrap();
+        let grant = c
+            .authorize(&p, Create, Target::File(2), || Some("test".into()))
+            .unwrap();
+        c.grant_created_write(3, &grant);
+        let ask = || c.authorize(&p, Write, Target::File(3), || Some("test".into()));
+        assert_eq!(ask().unwrap().expires, grant.expires);
+        c.cache
+            .lock()
+            .unwrap()
+            .targets
+            .values_mut()
+            .for_each(|entry| entry.0 = Instant::now());
+        assert!(ask().is_none());
     }
 }

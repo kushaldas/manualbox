@@ -1,4 +1,5 @@
 <script setup>
+import { ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 
 const props = defineProps({
@@ -29,25 +30,28 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['update:modelValue', 'update:mountMode', 'refresh-drives'])
+const browseError = ref('')
 
 async function browseDirectory() {
-  const selected = await open({
-    directory: true,
-    multiple: false,
-    title:
-      props.platform === 'windows'
-        ? 'Select an empty folder (or parent folder) for mounting'
-        : 'Select an empty directory as mount path'
-  })
-  if (typeof selected === 'string' && selected) {
-    emit('update:modelValue', selected)
+  browseError.value = ''
+  try {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: 'Select an empty folder for mounting'
+    })
+    if (selected) emit('update:modelValue', selected)
+  } catch (err) {
+    browseError.value = String(err)
   }
 }
 
 function switchWindowsMode(mode) {
+  if (mode === props.mountMode) return
+  browseError.value = ''
   emit('update:mountMode', mode)
   if (mode === 'driveLetter') {
-    const fallback = props.availableDrives[0] || 'M:'
+    const fallback = props.availableDrives[0] || ''
     emit('update:modelValue', fallback)
   } else {
     emit('update:modelValue', '')
@@ -91,6 +95,14 @@ function switchWindowsMode(mode) {
         :disabled="disabled"
         @change="$emit('update:modelValue', $event.target.value)"
       >
+        <option
+          v-if="modelValue && !availableDrives.includes(modelValue)"
+          :value="modelValue"
+          disabled
+        >
+          {{ modelValue }} {{ disabled ? '' : '(unavailable)' }}
+        </option>
+        <option v-if="!modelValue" value="" disabled>Choose a free drive</option>
         <option v-for="drive in availableDrives" :key="drive" :value="drive">
           {{ drive }}
         </option>
@@ -114,7 +126,7 @@ function switchWindowsMode(mode) {
         :placeholder="
           platform === 'windows'
             ? 'e.g. C:\\Users\\you\\secured (empty or new folder)'
-            : defaultPath || '~/secured (leave empty for default)'
+            : defaultPath || 'Path to an empty directory'
         "
         :disabled="disabled"
         @input="$emit('update:modelValue', $event.target.value)"
@@ -123,6 +135,7 @@ function switchWindowsMode(mode) {
         Browse…
       </button>
     </div>
+    <p v-if="browseError" class="notice error" role="alert">{{ browseError }}</p>
   </div>
 </template>
 
@@ -176,6 +189,7 @@ function switchWindowsMode(mode) {
 .text-input,
 .select-input {
   flex: 1;
+  min-width: 0;
   height: 40px;
   padding: 0 12px;
   border: 1px solid var(--color-border);

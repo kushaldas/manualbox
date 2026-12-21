@@ -1,0 +1,179 @@
+.main-shell {
+  --color-primary: #126953;
+  --color-primary-hover: #0c5845;
+  --color-text: #162f44;
+  --color-text-light: #52677a;
+  --color-error: #ac3029;
+  --color-border: #cfdae3;
+  --font-size-normal: 14px;
+  display: grid;
+  grid-template-columns: clamp(222px, 24%, 290px) minmax(0, 1fr);
+  height: 100%;
+  background: #f5f8fa;
+  color: var(--color-text);
+  font-family: 'Avenir Next', 'Segoe UI Variable', 'Cantarell', 'DejaVu Sans', sans-serif;
+  font-size: var(--font-size-normal);
+  accent-color: var(--color-primary);
+}
+.main-shell main {
+  display: flex;
+  flex-direction: column;
+  gap: 21px;
+  grid-column: 2;
+  min-height: 0;
+  overflow: auto;
+  padding: 27px clamp(18px, 3vw, 42px) 25px;
+}
+.main-shell h1 {
+  font-size: 26px;
+  letter-spacing: -0.6px;
+  line-height: 1.25;
+}
+.main-shell h2 {
+  font-size: 18px;
+  letter-spacing: -0.25px;
+}
+.main-shell button:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+.main-shell input:focus,
+.main-shell select:focus {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px #12695324;
+}
+.main-shell .stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.main-shell .actions,
+.main-shell .line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.main-shell .actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.main-shell .btn,
+.main-shell .control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 14px;
+  color: inherit;
+  background: white;
+  border: 1px solid var(--color-border);
+  border-radius: var(--input-radius);
+}
+.main-shell .btn {
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 600;
+  transition: background 0.12s;
+}
+.main-shell .btn:hover:enabled {
+  background: #eef4f7;
+}
+.main-shell .btn.primary {
+  color: white;
+  background: var(--color-primary);
+  border-color: transparent;
+}
+.main-shell .btn.primary:hover:enabled {
+  background: var(--color-primary-hover);
+}
+.main-shell .btn.danger {
+  color: white;
+  background: var(--color-error);
+  border-color: transparent;
+}
+.main-shell .btn.danger:hover:enabled {
+  background: #942820;
+}
+.main-shell .control {
+  width: 100%;
+  min-width: 0;
+  padding: 0 12px;
+}
+.main-shell .field-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+.main-shell .field-label .control,
+.main-shell .field-label + .line {
+  margin-top: 6px;
+}
+.main-shell .check {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  cursor: pointer;
+}
+.main-shell .check input {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+.main-shell .hint {
+  color: var(--color-text-light);
+  font-size: 13px;
+  margin-top: -8px;
+}
+.main-shell .segmented {
+  display: inline-flex;
+  align-self: flex-start;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  overflow: hidden;
+}
+.main-shell .segmented button {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  background: white;
+  color: var(--color-text-light);
+  padding: 6px 12px;
+  border: 0;
+}
+.main-shell .segmented button:focus-visible {
+  outline-offset: -2px;
+}
+.main-shell .segmented button:hover {
+  background: #edf3f7;
+}
+.main-shell .segmented button[aria-pressed='true'] {
+  background: #dcefe9;
+  color: #155542;
+}
+.main-shell .notice {
+  padding: 10px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.main-shell .notice.warning {
+  background: #fff3da;
+  color: #753b0a;
+}
+.main-shell .notice.error {
+  background: #ffeae6;
+  color: #972b27;
+}
+.main-shell .notice .actions {
+  margin-top: 12px;
+}
+@media (max-height: 620px) {
+  .main-shell main {
+    padding-block: 16px;
+    gap: 14px;
+  }
+  .main-shell .stack {
+    gap: 12px;
+  }
+}

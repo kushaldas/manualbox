@@ -1,146 +1,157 @@
+import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-let listenersBound = false
+/**
+ * Rust owns the vault registry, session lifetimes and activity history.
+ * The UI chooses a registry ID and submits commands against that specific ID.
+ * Each form owns its secrets and any foreign-lock confirmation. The shared store
+ * tracks pending work so switching vaults keeps other sessions usable.
+ */
+export const useAppStore = defineStore('app', () => {
+	const info = ref(null)
+	const vaults = computed(() => info.value?.vaults || [])
+	const selectedVaultId = ref(null)
+	const selectedVault = computed(() => vaults.value.find((v) => v.id === selectedVaultId.value))
+	const logs = ref([])
+	const logFilter = ref('all')
+	const error = ref('')
+	const pending = ref({})
+	const formGeneration = ref(0)
+	const bulkPending = ref(false)
+	const availableDrives = ref([])
+	let latestRequest = 0
 
-export const useAppStore = defineStore('app', {
-  state: () => ({
-    version: '',
-    platform: '',
-    defaultMountMode: 'directory',
-    defaultMountPath: '',
-    storagePath: '',
-    vaultStatus: 'missing', // 'missing' | 'ready' | 'legacy' | 'unknown'
-    vaultAuthMode: null, // 'passphrase' | 'key' | null
-    prereqs: {
-      available: true,
-      backendName: '',
-      message: '',
-      installUrl: null
-    },
-    availableDrives: [],
-    mounted: false,
-    mountPath: '',
-    logs: [],
-    busy: false,
-    errorMessage: ''
-  }),
+	// The log array buffers events while the first get_app_info is in flight.
+	// A snapshot can overlap those events, and concurrent emitters can
+	// deliver an older entry late. Use Rust's insertion order in both cases.
+	function mergeLogs(entries) {
+		const byId = new Map(logs.value.map((entry) => [entry.id, entry]))
+		for (const entry of entries) byId.set(entry.id, entry)
+		logs.value = [...byId.values()].sort((a, b) => a.id - b.id).slice(-500)
+	}
 
-  actions: {
-    async init() {
-      await this.loadAppInfo()
-      if (!listenersBound) {
-        listenersBound = true
-        await listen('log-entry', (event) => {
-          this.logs.push(event.payload)
-          if (this.logs.length > 500) {
-            this.logs.splice(0, this.logs.length - 500)
-          }
-        })
-        await listen('mount-state-changed', async (event) => {
-          this.mounted = Boolean(event.payload.mounted)
-          if (event.payload.mountPath) {
-            this.mountPath = event.payload.mountPath
-          }
-          await this.loadAppInfo()
-        })
-      }
-    },
+	async function refresh() {
+		// Events, tray commands and form submissions can cause overlapping refreshes.
+		const request = ++latestRequest
+		try {
+			const result = await invoke('get_app_info')
+			if (request !== latestRequest) return
+			const { logs: history, availableDrives: drives, ...snapshot } = result
+			if (!info.value) mergeLogs(history)
+			info.value = snapshot
+			availableDrives.value = drives
+			if (!selectedVault.value) selectedVaultId.value = vaults.value[0]?.id ?? null
+			if (!selectedVaultId.value) logFilter.value = 'all'
+			error.value = ''
+		} catch (err) {
+			if (request === latestRequest) error.value = String(err)
+		}
+	}
 
-    async loadAppInfo() {
-      const info = await invoke('get_app_info')
-      this.version = info.version
-      this.platform = info.platform
-      this.defaultMountMode = info.defaultMountMode
-      this.defaultMountPath = info.defaultMountPath
-      this.storagePath = info.storagePath
-      this.vaultStatus = info.vaultStatus
-      this.vaultAuthMode = info.vaultAuthMode
-      this.prereqs = info.prereqs
-      this.availableDrives = info.availableDrives || []
-      this.mounted = info.mounted
-      this.mountPath = info.mountPath || this.mountPath || info.defaultMountPath
-      this.logs = info.logs || []
-    },
+	async function init() {
+		const unlisten = []
+		try {
+			unlisten.push(
+				await listen('log-entry', ({ payload }) => {
+					const last = logs.value.at(-1)
+					if (last && payload.id <= last.id) {
+						mergeLogs([payload])
+						return
+					}
+					logs.value.push(payload)
+					if (logs.value.length > 500) logs.value.shift()
+				})
+			)
+			unlisten.push(
+				await listen('mount-state-changed', () => {
+					// Events must invalidate older snapshots even during local commands.
+					refresh()
+				})
+			)
+			// Hiding the native window keeps the WebView alive. Remount the
+			// workspace to release the forms and any pending takeover response.
+			unlisten.push(await listen('clear-secrets', () => formGeneration.value++))
+			await refresh()
+		} catch (err) {
+			error.value = String(err)
+		}
+		return () => unlisten.forEach((stop) => stop())
+	}
 
-    async refreshDrives() {
-      this.availableDrives = await invoke('list_drive_letters')
-    },
+	async function refreshDrives() {
+		try {
+			availableDrives.value = await invoke('list_drive_letters')
+		} catch (err) {
+			error.value = String(err)
+		}
+	}
 
-    async generateNewKey() {
-      return await invoke('generate_new_key')
-    },
+	async function addVault(config) {
+		const id = await invoke('add_vault', config)
+		await refresh()
+		selectedVaultId.value = id
+	}
 
-    async createAndMount({ mountPath, mountMode, authMode, secret }) {
-      this.busy = true
-      this.errorMessage = ''
-      try {
-        const mountedAt = await invoke('create_and_mount_vault', {
-          mountPath,
-          mountMode,
-          authMode,
-          secret
-        })
-        this.mounted = true
-        this.mountPath = mountedAt
-        this.vaultStatus = 'ready'
-        this.vaultAuthMode = authMode
-        return mountedAt
-      } catch (err) {
-        this.errorMessage = String(err)
-        throw err
-      } finally {
-        this.busy = false
-      }
-    },
+	function isBusy(vault) {
+		return bulkPending.value || vault.busy || Boolean(pending.value[vault.id])
+	}
 
-    async mountVault({ mountPath, mountMode, secret }) {
-      this.busy = true
-      this.errorMessage = ''
-      try {
-        const mountedAt = await invoke('mount_vault', {
-          mountPath,
-          mountMode,
-          secret
-        })
-        this.mounted = true
-        this.mountPath = mountedAt
-        return mountedAt
-      } catch (err) {
-        this.errorMessage = String(err)
-        throw err
-      } finally {
-        this.busy = false
-      }
-    },
+	// Keep command arguments out of reactive state. Always re-read the session
+	// after attempting a command instead of assuming it succeeded atomically.
+	async function run(vaultId, command, fields = {}) {
+		const vault = vaults.value.find((v) => v.id === vaultId)
+		if (!vault || isBusy(vault)) throw new Error('Vault is unavailable or busy.')
+		pending.value[vaultId] = command
+		try {
+			return await invoke(command, { vaultId, ...fields })
+		} finally {
+			// Creation and migration can succeed even if attaching the mount failed.
+			await refresh()
+			delete pending.value[vaultId]
+		}
+	}
 
-    async unmountVault() {
-      this.busy = true
-      this.errorMessage = ''
-      try {
-        await invoke('unmount_vault')
-        this.mounted = false
-        await this.loadAppInfo()
-      } catch (err) {
-        this.errorMessage = String(err)
-        throw err
-      } finally {
-        this.busy = false
-      }
-    },
+	async function runAll(command) {
+		if (bulkPending.value) return
+		bulkPending.value = true
+		try {
+			await invoke(command)
+		} finally {
+			await refresh()
+			bulkPending.value = false
+		}
+	}
 
-    async saveVaultNow() {
-      this.busy = true
-      this.errorMessage = ''
-      try {
-        await invoke('save_vault_now')
-      } catch (err) {
-        this.errorMessage = String(err)
-        throw err
-      } finally {
-        this.busy = false
-      }
-    }
-  }
+	return {
+		info,
+		vaults,
+		formGeneration,
+		selectedVaultId,
+		selectedVault,
+		logs,
+		logFilter,
+		error,
+		availableDrives,
+		pending,
+		bulkPending,
+		isBusy,
+		init,
+		refresh,
+		refreshDrives,
+		addVault,
+		generateNewKey: () => invoke('generate_new_key'),
+		inspectVaultPath: (path) => invoke('inspect_vault_path', { path }),
+		updateVault: (id, fields) => run(id, 'update_vault', fields),
+		removeVault: (id) => run(id, 'remove_vault'),
+		createAndMount: (id, fields) => run(id, 'create_and_mount_vault', fields),
+		mountVault: (id, secret, forceTakeover) => run(id, 'mount_vault', { secret, forceTakeover }),
+		changeSecret: (id, fields) => run(id, 'change_vault_secret', fields),
+		retryCredentialChange: (id) => run(id, 'retry_credential_change'),
+		unmountVault: (id) => run(id, 'unmount_vault'),
+		saveVaultNow: (id) => run(id, 'save_vault_now'),
+		saveAll: () => runAll('save_all_vaults'),
+		unmountAll: () => runAll('unmount_all_vaults')
+	}
 })
