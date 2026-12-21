@@ -3,12 +3,13 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
+use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
@@ -206,30 +207,112 @@ struct Owner {
     started_at: String,
 }
 
-fn read_owner(file: &mut File) -> io::Result<Option<Owner>> {
+// Each slot occupies a separate 4 KiB region of the locked inode. The
+// previous plain JSON format fits in slot zero. Generation one therefore
+// goes in slot one, preserving even a maximum-length legacy owner.
+const SLOT_SIZE: usize = 4096;
+const MAGIC: &[u8; 4] = b"MBL1";
+const HEADER: usize = MAGIC.len() + 8;
+const CHECKSUM_AT: usize = SLOT_SIZE - 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnerRecord {
+    generation: u64,
+    owner: Option<Owner>,
+}
+
+/// Encodes a fixed-size slot so a shorter hostname cannot leave an old
+/// suffix. The checksum detects torn writes, including a torn generation.
+fn encode_slot(owner: &Owner, generation: u64) -> io::Result<[u8; SLOT_SIZE]> {
+    let mut slot = [b' '; SLOT_SIZE];
+    slot[..MAGIC.len()].copy_from_slice(MAGIC);
+    slot[MAGIC.len()..HEADER].copy_from_slice(&generation.to_le_bytes());
+    serde_json::to_writer(&mut slot[HEADER..CHECKSUM_AT], owner).map_err(io::Error::other)?;
+    let (body, checksum) = slot.split_at_mut(CHECKSUM_AT);
+    checksum.copy_from_slice(&Blake2s256::digest(body));
+    Ok(slot)
+}
+
+/// Accepts only a complete generation in its assigned slot. Each checksum
+/// covers the version, generation, JSON and all padding.
+fn decode_slot(slot: &[u8], position: usize) -> Option<OwnerRecord> {
+    if slot.len() != SLOT_SIZE || !slot.starts_with(MAGIC) {
+        return None;
+    }
+    let (body, checksum) = slot.split_at(CHECKSUM_AT);
+    if Blake2s256::digest(body)[..] != *checksum {
+        return None;
+    }
+    let generation = u64::from_le_bytes(body[MAGIC.len()..HEADER].try_into().ok()?);
+    if generation == 0 || generation % 2 != position as u64 {
+        return None;
+    }
+    Some(OwnerRecord {
+        generation,
+        owner: Some(serde_json::from_slice(&body[HEADER..]).ok()?),
+    })
+}
+
+/// Reads the newest intact owner. During the first publication the
+/// zero-extended original record is the fallback until slot one validates.
+fn read_owner(file: &mut File) -> io::Result<OwnerRecord> {
     file.rewind()?;
     let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    if bytes.len() > 4096 {
+    file.take((2 * SLOT_SIZE + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 2 * SLOT_SIZE {
         return Err(io::Error::other("Oversized lock record"));
     }
-    Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
-        io::Error::other("Invalid vault.lock. Verify the vault has finished syncing.")
-    })?))
+    if let Some(record) = bytes
+        .chunks(SLOT_SIZE)
+        .enumerate()
+        .filter_map(|(i, slot)| decode_slot(slot, i))
+        .max_by_key(|r| r.generation)
+    {
+        return Ok(record);
+    }
+
+    let invalid = || io::Error::other("Invalid vault.lock. Verify the vault has finished syncing.");
+    let legacy = if bytes.len() == 2 * SLOT_SIZE {
+        let (first, second) = bytes.split_at(SLOT_SIZE);
+        // Sectors can reach disk out of order. Even if the tail was
+        // persisted first, the header can only contain the reserved
+        // zeros or bytes from the generation-one header.
+        let initial_header = MAGIC.iter().copied().chain(1u64.to_le_bytes());
+        if second
+            .iter()
+            .zip(initial_header)
+            .any(|(&byte, expected)| byte != 0 && byte != expected)
+        {
+            return Err(invalid());
+        }
+        let end = first.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        &first[..end]
+    } else if bytes.len() <= SLOT_SIZE {
+        &bytes[..]
+    } else {
+        return Err(invalid());
+    };
+    let owner = if legacy.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_slice(legacy).map_err(|_| invalid())?)
+    };
+    Ok(OwnerRecord {
+        generation: 0,
+        owner,
+    })
 }
 
 // A takeover confirms only the specific warning the user just saw. A synced
 // replacement since that warning must be presented for fresh confirmation.
-static WARNINGS: LazyLock<Mutex<HashMap<PathBuf, (Owner, Instant)>>> =
+static WARNINGS: LazyLock<Mutex<HashMap<PathBuf, (OwnerRecord, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug)]
 pub struct VaultLock {
     lock: LockedFile,
-    observed: Option<Owner>,
+    observed: OwnerRecord,
     local: Owner,
     confirmed: bool,
 }
@@ -240,13 +323,13 @@ impl VaultLock {
         let mut lock = LockedFile::open(&path)?;
         let observed = read_owner(&mut lock.0)?;
         let hostname = hostname()?;
-        if let Some(owner) = &observed {
+        if let Some(owner) = &observed.owner {
             if owner.hostname != hostname {
                 let mut warnings = WARNINGS.lock().unwrap();
                 warnings.retain(|_, (_, when)| when.elapsed() < Duration::from_secs(300));
                 let previous = warnings.remove(&path);
-                if !force_takeover || previous.as_ref().map(|(who, _)| who) != Some(owner) {
-                    warnings.insert(path, (owner.clone(), Instant::now()));
+                if !force_takeover || previous.as_ref().map(|(who, _)| who) != Some(&observed) {
+                    warnings.insert(path, (observed.clone(), Instant::now()));
                     return Err(LockError::ForeignHostLock {
                         hostname: owner.hostname.clone(),
                         pid: owner.pid,
@@ -280,11 +363,33 @@ impl VaultLock {
         if read_owner(file)? != self.observed {
             return Err(io::Error::other("Vault owner changed during unlock. Retry.").into());
         }
-        let bytes = serde_json::to_vec(&self.local).map_err(io::Error::other)?;
-        file.rewind()?;
-        file.write_all(&bytes)?;
-        file.set_len(bytes.len() as u64)?;
+        let generation = self
+            .observed
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Lock generation exhausted"))?;
+        let slot = encode_slot(&self.local, generation)?;
+        if self.observed.generation == 0 {
+            // Reserve both slots before writing. A crash here leaves the
+            // original JSON or the original empty state in slot zero.
+            file.set_len((2 * SLOT_SIZE) as u64)?;
+            file.sync_all()?;
+        }
+        file.seek(SeekFrom::Start((generation % 2) * SLOT_SIZE as u64))?;
+        #[cfg(test)]
+        if let Ok(count) = std::env::var("MANUALBOX_TEST_OWNER_PREFIX") {
+            // Persist only the prefix and exit without clearing the OS lock
+            // or running VaultLock::drop, as in an interrupted write_all.
+            file.write_all(&slot[..count.parse::<usize>().unwrap()])?;
+            file.sync_all()?;
+            std::process::exit(43);
+        }
+        file.write_all(&slot)?;
         file.sync_all()?;
+        self.observed = OwnerRecord {
+            generation,
+            owner: Some(self.local.clone()),
+        };
         self.confirmed = true;
         Ok(())
     }
@@ -293,7 +398,7 @@ impl VaultLock {
 impl Drop for VaultLock {
     fn drop(&mut self) {
         let file = &mut self.lock.0;
-        if self.confirmed && read_owner(file).ok().flatten().as_ref() == Some(&self.local) {
+        if self.confirmed && read_owner(file).is_ok_and(|record| record == self.observed) {
             if let Err(error) = file.set_len(0).and_then(|_| file.sync_all()) {
                 log::warn!("Could not clear vault owner record: {error}");
             }
@@ -350,6 +455,138 @@ mod tests {
         assert!(temp.path().join("vault.lock").metadata().unwrap().len() > 0);
         let mut lock = VaultLock::acquire(temp.path(), false).unwrap();
         lock.confirm().unwrap();
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_previous_owner_and_exclusion() {
+        const CHILD_DIR: &str = "MANUALBOX_TEST_OWNER_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = Path::new(&dir);
+            let mut lock = match VaultLock::acquire(dir, false) {
+                Err(LockError::ForeignHostLock { .. }) => VaultLock::acquire(dir, true).unwrap(),
+                other => other.unwrap(),
+            };
+            lock.confirm().unwrap();
+            panic!("expected interruption");
+        }
+
+        let foreign = Owner {
+            hostname: format!("foreign-{}", "x".repeat(180)),
+            pid: 73,
+            started_at: "2026-01-01".into(),
+        };
+        let legacy = serde_json::to_vec(&foreign).unwrap();
+        let mut first = vec![0; SLOT_SIZE];
+        first.extend(encode_slot(&foreign, 1).unwrap());
+        let mut second = first.clone();
+        second[..SLOT_SIZE].copy_from_slice(&encode_slot(&foreign, 2).unwrap());
+
+        // Cover initial allocation, a short magic prefix, legacy takeover,
+        // both alternating slots, and new JSON with a stale checksum.
+        for (original, generation, cut) in [
+            (&[][..], 0, 0),
+            (&[][..], 0, 2),
+            (legacy.as_slice(), 0, HEADER + 10),
+            (first.as_slice(), 1, HEADER + 20),
+            (second.as_slice(), 2, CHECKSUM_AT),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let path = dir.join("vault.lock");
+            fs::write(&path, original).unwrap();
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(&path).unwrap().ino()
+            };
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vault_lock::tests::interrupted_publication_preserves_previous_owner_and_exclusion"])
+                .env(CHILD_DIR, dir)
+                .env("MANUALBOX_TEST_OWNER_PREFIX", cut.to_string())
+                .status().unwrap();
+            assert_eq!(status.code(), Some(43));
+
+            let takeover = !original.is_empty();
+            if takeover {
+                assert!(matches!(
+                    VaultLock::acquire(dir, false),
+                    Err(LockError::ForeignHostLock { pid: 73, .. })
+                ));
+            }
+            let mut retry = VaultLock::acquire(dir, takeover).unwrap();
+            assert_eq!(retry.observed.generation, generation);
+            assert_eq!(retry.observed.owner.as_ref(), takeover.then_some(&foreign));
+            retry.confirm().unwrap();
+            assert_eq!(retry.observed.generation, generation + 1);
+            assert_eq!(read_owner(&mut retry.lock.0).unwrap(), retry.observed);
+            assert!(matches!(
+                VaultLock::acquire(dir, true),
+                Err(LockError::AlreadyLockedLocally)
+            ));
+            drop(retry);
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+            }
+        }
+    }
+
+    #[test]
+    fn first_publication_can_persist_the_tail_before_the_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let owner = Owner {
+            hostname: format!("other-{}", hostname().unwrap()),
+            pid: 73,
+            started_at: "2026-01-01".into(),
+        };
+        let mut bytes = serde_json::to_vec(&owner).unwrap();
+        bytes.resize(SLOT_SIZE, 0);
+        bytes.extend(encode_slot(&owner, 1).unwrap());
+        bytes[SLOT_SIZE..SLOT_SIZE + 512].fill(0);
+        fs::write(dir.join("vault.lock"), bytes).unwrap();
+        assert!(matches!(
+            VaultLock::acquire(dir, false),
+            Err(LockError::ForeignHostLock { pid: 73, .. })
+        ));
+        let mut retry = VaultLock::acquire(dir, true).unwrap();
+        assert_eq!(retry.observed.generation, 0);
+        retry.confirm().unwrap();
+    }
+
+    #[test]
+    fn changed_generation_requires_new_takeover_and_corrupt_slots_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("vault.lock");
+        let owner = Owner {
+            hostname: format!("other-{}", hostname().unwrap()),
+            pid: 24,
+            started_at: "2026-01-01".into(),
+        };
+        let mut slots = vec![0; SLOT_SIZE];
+        slots.extend(encode_slot(&owner, 1).unwrap());
+        fs::write(&path, &slots).unwrap();
+        assert!(matches!(
+            VaultLock::acquire(dir, false),
+            Err(LockError::ForeignHostLock { .. })
+        ));
+        slots[..SLOT_SIZE].copy_from_slice(&encode_slot(&owner, 2).unwrap());
+        fs::write(&path, &slots).unwrap();
+        assert!(matches!(
+            VaultLock::acquire(dir, true),
+            Err(LockError::ForeignHostLock { .. })
+        ));
+        slots[CHECKSUM_AT] ^= 1;
+        slots[SLOT_SIZE + CHECKSUM_AT] ^= 1;
+        fs::write(&path, &slots).unwrap();
+        assert!(matches!(
+            VaultLock::acquire(dir, true),
+            Err(LockError::Io(_))
+        ));
+        assert_eq!(fs::read(path).unwrap(), slots);
     }
 
     #[test]

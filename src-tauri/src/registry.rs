@@ -59,18 +59,25 @@ impl VaultConfig {
 
     /// Resolve on a worker before reserving under the session mutex.
     pub fn paths(&self) -> Result<VaultPaths, String> {
+        let paths = self.resolve_paths(Resolution::Strict)?;
+        if overlap(&paths.vault, &paths.mount) {
+            return Err("The vault and mount paths must be separate, non-nested locations.".into());
+        }
+        Ok(paths)
+    }
+
+    /// Resolve the endpoints independently. A disconnected storage volume
+    /// must not hide a reachable mount directory or its aliases.
+    fn resolve_paths(&self, mode: Resolution) -> Result<VaultPaths, String> {
         self.validate_fields()?;
-        let vault = resolved(Path::new(&self.vault_path))?;
+        let vault = resolved(Path::new(&self.vault_path), mode)?;
         let mount = match self.mount_mode {
-            MountMode::Directory => resolved(Path::new(&self.mount_path))?,
+            MountMode::Directory => resolved(Path::new(&self.mount_path), mode)?,
             MountMode::DriveLetter => {
                 let letter = drive_letter(&self.mount_path)?;
                 PathBuf::from(format!("{letter}:\\"))
             }
         };
-        if overlap(&vault, &mount) {
-            return Err("The vault and mount paths must be separate, non-nested locations.".into());
-        }
         Ok(VaultPaths { vault, mount })
     }
 }
@@ -108,17 +115,39 @@ fn validate_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-// The mount target, vault, and one or more ancestors may not exist yet.
-// Resolve existing ancestors before comparing components, including symlinks.
-fn resolved(path: &Path) -> Result<PathBuf, String> {
-    for parent in path.ancestors() {
+#[derive(Clone, Copy)]
+enum Resolution {
+    /// New paths and live reservations must resolve on this machine.
+    Strict,
+    /// Existing entries still reserve their names while storage is offline.
+    Registered,
+}
+
+/// Resolves the deepest accessible ancestor of an already validated path.
+/// Keep missing components, including the drive or share when even its
+/// root is unavailable. Never apply this fallback to a mount request.
+fn resolved(path: &Path, mode: Resolution) -> Result<PathBuf, String> {
+    for parent in path.ancestors().take_while(|p| p.is_absolute()) {
         match fs::canonicalize(parent) {
             Ok(base) => {
                 let suffix = path
                     .strip_prefix(parent)
                     .expect("ancestor must be a prefix");
+                // Some platforms report NotFound for a child of a file.
+                // That ancestor can reserve a stored name, but cannot host
+                // a new vault or mount directory.
+                if matches!(mode, Resolution::Strict)
+                    && !suffix.as_os_str().is_empty()
+                    && !base.is_dir()
+                {
+                    return Err(format!(
+                        "'{}' is not an accessible directory.",
+                        parent.display()
+                    ));
+                }
                 return Ok(comparison_path(base.join(suffix)));
             }
+            Err(_) if matches!(mode, Resolution::Registered) => continue,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if fs::symlink_metadata(parent).is_ok() {
                     return Err(format!("Cannot resolve link at '{}'.", parent.display()));
@@ -126,6 +155,9 @@ fn resolved(path: &Path) -> Result<PathBuf, String> {
             }
             Err(err) => return Err(format!("Cannot resolve '{}': {err}", parent.display())),
         }
+    }
+    if matches!(mode, Resolution::Registered) {
+        return Ok(comparison_path(path.to_owned()));
     }
     Err(format!(
         "Cannot resolve '{}'. Check the volume is connected.",
@@ -311,7 +343,7 @@ impl VaultRegistry {
         let candidate = config.paths()?;
         for entry in &self.vaults {
             if entry.id != config.id {
-                candidate.check_conflict(&entry.paths()?)?;
+                candidate.check_conflict(&entry.resolve_paths(Resolution::Registered)?)?;
             }
         }
         Ok(())
@@ -471,6 +503,71 @@ mod tests {
     }
 
     #[test]
+    fn offline_storage_does_not_block_unrelated_add_or_retarget() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let path = root.join("registry.json");
+        let mut registry = VaultRegistry::load_at(path.clone(), root).unwrap();
+        let volume = root.join("removable");
+        fs::create_dir(&volume).unwrap();
+        let offline = config(&volume, "offline");
+        let offline_id = registry.add(offline.clone()).unwrap();
+
+        // A non-directory ancestor makes canonicalization fail even when
+        // the tests run as root. No actual removable media is required.
+        fs::remove_dir(&volume).unwrap();
+        fs::write(&volume, b"offline").unwrap();
+        assert!(offline.paths().is_err());
+        let id = registry.add(config(root, "online")).unwrap();
+        let mut online = registry.get(&id).unwrap();
+        online.mount_path = root.join("retargeted").to_string_lossy().into();
+        registry.update(online.clone()).unwrap();
+        let stored = registry.snapshot().unwrap();
+        assert_eq!(stored.get(&id).unwrap().mount_path, online.mount_path);
+        assert_eq!(
+            stored.get(&offline_id).unwrap().vault_path,
+            offline.vault_path
+        );
+
+        // The unavailable subtree still conflicts with a reachable ancestor.
+        let before = fs::read(&path).unwrap();
+        online.mount_path = volume.to_string_lossy().into();
+        assert!(registry.update(online).unwrap_err().contains("overlaps"));
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_entry_keeps_alias_checks_for_both_endpoints() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let mut registry = VaultRegistry::load_at(root.join("registry.json"), root).unwrap();
+        let storage = root.join("storage");
+        let mount = root.join("mount");
+        fs::create_dir(&storage).unwrap();
+        fs::create_dir(&mount).unwrap();
+        symlink(&storage, root.join("storage-alias")).unwrap();
+        symlink(&mount, root.join("mount-alias")).unwrap();
+        let mut offline = config(root, "offline");
+        offline.vault_path = root
+            .join("storage-alias/volume/data")
+            .to_string_lossy()
+            .into();
+        offline.mount_path = root.join("mount-alias/vault").to_string_lossy().into();
+        registry.add(offline.clone()).unwrap();
+        symlink(root.join("absent"), storage.join("volume")).unwrap();
+        assert!(offline.paths().is_err());
+        registry.add(config(root, "unrelated")).unwrap();
+
+        for conflict in [storage, mount.join("vault/nested")] {
+            let mut candidate = config(root, "other");
+            candidate.vault_path = conflict.to_string_lossy().into();
+            assert!(registry.add(candidate).unwrap_err().contains("overlaps"));
+        }
+    }
+
+    #[test]
     fn invalid_ttl_and_paths_do_not_replace_settings() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -486,6 +583,31 @@ mod tests {
         default.mount_path = "relative".into();
         assert!(reg.update(default).is_err());
         assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_drive_still_reserves_its_letter() {
+        let Some(drive) = crate::backend::list_available_drive_letters()
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let mut registry = VaultRegistry::load_at(root.join("registry.json"), root).unwrap();
+        // Simulate a registry saved when this drive was attached.
+        let mut offline = config(root, "external");
+        offline.id = new_id();
+        offline.vault_path = format!(r"{drive}\storage");
+        registry.vaults = vec![offline];
+        registry.save().unwrap();
+        let id = registry.add(config(root, "local")).unwrap();
+        let mut local = registry.get(&id).unwrap();
+        local.mount_mode = MountMode::DriveLetter;
+        local.mount_path = drive.to_lowercase();
+        assert!(registry.update(local).unwrap_err().contains("overlaps"));
     }
 
     #[cfg(windows)]
