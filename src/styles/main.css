@@ -10,13 +10,14 @@
   /* Semantic Colors */
   --color-error: #D30000;
   --color-error-hover: #AD0000;
-  --color-warning: #B45309;
+  --color-warning: #984609;
   --color-warning-bg: #FEF3C7;
   --color-warning-border: #F59E0B;
-  --color-success: #2E7D32;
+  --color-success: #286D2C;
   --color-success-hover: #256628;
   --color-success-bg: #E8F5E9;
   --color-border: #D0D7DE;
+  --color-input-border: #78899A;
 
   /* Neutral Colors */
   --color-bg: #F7F9FC;
@@ -59,10 +60,28 @@ input, select, textarea, button {
   font-size: var(--font-size-normal);
 }
 
+input::placeholder {
+  color: var(--color-text-light);
+  opacity: 1;
+}
+
 input:focus, select:focus, textarea:focus {
-  outline: none;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px rgba(19, 111, 217, 0.16);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .mono {

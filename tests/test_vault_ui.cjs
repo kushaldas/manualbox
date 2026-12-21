@@ -179,12 +179,79 @@ async function openPage(t, width, height, route, bootstrapLogs) {
 
 async function openWorkspace(t, width = 1040, height = 680) {
 	const { page, button, click } = await openPage(t, width, height, '')
-	await page.locator('#new-passphrase').fill('test-passphrase')
-	await page.locator('#confirm-passphrase').fill('test-passphrase')
+	await page.getByLabel('New passphrase', { exact: true }).fill('test-passphrase')
+	await page.getByLabel('Confirm passphrase', { exact: true }).fill('test-passphrase')
 	await click('Create & Mount')
 	await button('Unmount').waitFor()
 	return { page, button, click }
 }
+
+async function assertFocused(locator) {
+	await locator.waitFor()
+	assert(await locator.evaluate((element) => element === document.activeElement))
+}
+
+function description(locator) {
+	return locator.evaluate((element) =>
+		element.ariaDescribedByElements.map((item) => item.textContent).join(' ')
+	)
+}
+
+test('keyboard users can identify, reveal and validate each credential independently', async (t) => {
+	const { page, button } = await openPage(t, 840, 540, '')
+	await assertFocused(page.getByRole('heading', { level: 1, name: 'Personal' }))
+	const field = page.getByLabel('New passphrase', { exact: true })
+	const confirm = page.getByLabel('Confirm passphrase', { exact: true })
+	const reveal = button('Show value for New passphrase')
+	await field.fill('short')
+	assert.equal(await field.getAttribute('aria-invalid'), 'true')
+	assert.match(await description(field), /Use at least 8 characters/)
+	await page.keyboard.press('Tab')
+	await assertFocused(reveal)
+	await page.keyboard.press('Space')
+	assert.equal(await reveal.getAttribute('aria-pressed'), 'true')
+	assert.equal(await field.getAttribute('type'), 'text')
+	assert.equal(await confirm.getAttribute('type'), 'password')
+	await page.keyboard.press('Tab')
+	await assertFocused(confirm)
+	assert.equal(await field.getAttribute('type'), 'password')
+	assert.equal(await reveal.getAttribute('aria-pressed'), 'false')
+	await field.fill('test-passphrase')
+	await confirm.fill('mismatch')
+	assert.equal(await confirm.getAttribute('aria-invalid'), 'true')
+	assert.match(await description(confirm), /Passphrases do not match/)
+	assert(await button('Create & Mount').isDisabled())
+	await confirm.fill('test-passphrase')
+	assert(await button('Create & Mount').isEnabled())
+})
+
+test('Windows mount choices and path checks are exposed by name and state', async (t) => {
+	const { page, button, click } = await openPage(t, 1040, 680, '')
+	await button('Add Vault').waitFor()
+	await page.evaluate(() => {
+		Object.assign(window.fixture.info, {
+			platform: 'windows', defaultMountMode: 'driveLetter', availableDrives: ['M:', 'N:']
+		})
+		window.fixture.handlers['mount-state-changed']()
+	})
+	await button('Add Vault').press('Enter')
+	const dialog = page.getByRole('dialog', { name: 'Add Vault' })
+	await assertFocused(dialog.getByRole('textbox', { name: 'Vault name' }))
+	assert.equal(await button('Drive Letter').getAttribute('aria-pressed'), 'true')
+	await dialog.getByRole('combobox', { name: 'Mount Target' }).selectOption('N:')
+	await click('Folder')
+	assert.equal(await button('Folder').getAttribute('aria-pressed'), 'true')
+	assert.equal(await button('Drive Letter').getAttribute('aria-pressed'), 'false')
+	await dialog.getByRole('textbox', { name: 'Mount Target' }).fill('C:\\Mount')
+	const storage = dialog.getByRole('textbox', { name: 'Vault directory' })
+	await storage.fill('/work')
+	await dialog.getByRole('status').filter({ hasText: 'Choose a new or empty directory' }).waitFor()
+	assert.equal(await storage.getAttribute('aria-invalid'), 'true')
+	assert.match(await description(storage), /Choose a new or empty directory/)
+	await page.keyboard.press('Escape')
+	await dialog.waitFor({ state: 'detached' })
+	await assertFocused(button('Add Vault'))
+})
 
 test('activity merges events before and after the initial snapshot exactly once', async (t) => {
 	const entry = { timestamp: '09:44', level: 'info', vaultId: 'personal', vaultName: 'Personal' }
@@ -219,16 +286,20 @@ test('live settings, generated-key confirmation and removal at minimum size', as
 	assert(await button('Remove from List').isDisabled())
 	assert(await page.locator('#mount-path-input').isDisabled())
 	await page.getByRole('spinbutton').fill('86401')
+	assert.equal(await page.getByRole('spinbutton').getAttribute('aria-invalid'), 'true')
 	assert(await button('Save Settings').isDisabled())
 	await page.getByRole('spinbutton').fill('600')
 	await page.getByRole('checkbox').uncheck()
+	assert.match(await description(page.getByRole('checkbox')), /without asking/)
 	await click('Save Settings')
 	await page.getByText('reads only', { exact: true }).waitFor()
 	assert.equal(await page.evaluate(() => window.fixture.info.vaults[0].defaultTtlSecs), 600)
 
 	await click('Unmount All')
 	await click('Change Passphrase / Key')
-	await page.locator('#current-secret').fill('test-passphrase')
+	const current = page.getByLabel('Current passphrase', { exact: true })
+	await assertFocused(current)
+	await current.fill('test-passphrase')
 	await click('Generated Key')
 	assert(await button('Save Change').isDisabled())
 	await page.getByRole('checkbox').check()
@@ -241,8 +312,14 @@ test('live settings, generated-key confirmation and removal at minimum size', as
 
 	await click('Settings')
 	await click('Remove from List')
+	await page.getByRole('dialog', { name: 'Remove from List?' }).waitFor()
+	await assertFocused(button('Cancel'))
+	assert.match(await description(button('Remove from List')), /Personal/)
+	await page.keyboard.press('Enter')
+	await assertFocused(button('Remove from List'))
 	await click('Remove from List')
-	await page.getByText('No vaults', { exact: true }).waitFor()
+	await click('Remove from List')
+	await assertFocused(page.getByRole('heading', { name: 'No vaults' }))
 })
 
 test('credential recovery survives hidden forms and retries without secrets', async (t) => {
@@ -282,8 +359,13 @@ test('prompt keyboard controls cannot approve when selecting duration, scope or 
 			window.fixture.calls.filter((c) => c.command === 'respond_access_prompt').map((c) => c.args)
 		)
 	await page.getByText('To /new/report').waitFor()
+	await assertFocused(page.getByRole('heading', { name: 'Rename request for vault Work' }))
+	await page.keyboard.press('Enter')
+	await page.keyboard.press('Tab')
+	await assertFocused(page.getByRole('region', { name: 'Request details' }))
+	assert.deepEqual(await decisions(), [])
 	for (const label of ['Duration', 'Scope']) {
-		const select = page.getByRole('combobox', { name: label })
+		const select = page.getByRole('combobox', { name: label, exact: true })
 		await select.press('Enter')
 		await select.press('Enter')
 		assert.deepEqual(await decisions(), [])
@@ -292,8 +374,13 @@ test('prompt keyboard controls cannot approve when selecting duration, scope or 
 	assert.deepEqual(await decisions(), [{ id: 1, allow: false, ttlSecs: null, scope: null }])
 
 	await page.reload()
+	await button('Allow').press('Escape')
+	assert.deepEqual(await decisions(), [{ id: 1, allow: false, ttlSecs: null, scope: null }])
+
+	await page.reload()
 	await page.getByRole('combobox', { name: 'Duration' }).selectOption({ label: '10 minutes' })
 	await page.getByRole('combobox', { name: 'Scope' }).selectOption('vaultProcess')
+	assert.match(await description(button('Allow')), /throughout this vault/)
 	const bounds = await button('Allow').boundingBox()
 	assert(bounds.y + bounds.height <= 390)
 	await button('Allow').press('Enter')
@@ -311,12 +398,18 @@ test('stale path inspections, scoped takeover, dual mount and activity filtering
 	await page.getByText(/MBX1 file ·/).waitFor()
 	await page.evaluate(() => window.fixture.release())
 	await page.getByRole('dialog').getByRole('button', { name: 'Add Vault' }).click()
+	await assertFocused(page.getByRole('heading', { name: 'Work', exact: true }))
 	await page.locator('#secret-input').fill('work-passphrase')
 	await click('Unlock & Mount')
 	await button('Take Over Lock').waitFor()
+	await assertFocused(button('Cancel'))
+	assert.match(await description(button('Take Over Lock')), /other-host/)
 
-	await page.locator('nav button').first().click()
-	await page.locator('nav button').last().click()
+	const nav = page.getByRole('navigation', { name: 'Vaults' })
+	await nav.getByRole('button', { name: /Personal/ }).press('Enter')
+	await assertFocused(page.getByRole('heading', { name: 'Personal' }))
+	await nav.getByRole('button', { name: /Work/ }).press('Enter')
+	await assertFocused(page.getByRole('heading', { name: 'Work', exact: true }))
 	assert.equal(await page.locator('#secret-input').inputValue(), '')
 	assert(!(await button('Take Over Lock').isVisible()))
 	await page.locator('#secret-input').fill('work-passphrase')
@@ -352,6 +445,7 @@ test('stale path inspections, scoped takeover, dual mount and activity filtering
 		}
 	})
 	await click('Selected vault')
+	await page.getByRole('log', { name: 'Activity for Work' }).waitFor()
 	assert(!(await page.getByText('Mounted Personal', { exact: true }).isVisible()))
 	assert(await page.getByText('Mounted Work', { exact: true }).isVisible())
 	await click('All vaults')

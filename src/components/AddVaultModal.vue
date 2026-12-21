@@ -142,9 +142,10 @@ async function submit() {
           Existing vault
         </button>
       </div>
-      <label class="field-label"
-        >Vault name
+      <div>
+        <label class="field-label" for="vault-name">Vault name</label>
         <input
+          id="vault-name"
           v-model="name"
           class="control"
           required
@@ -152,7 +153,7 @@ async function submit() {
           :disabled="busy"
           placeholder="Personal"
         />
-      </label>
+      </div>
       <div>
         <label for="storage-path" class="field-label">{{
           existing ? 'Vault directory or MBX1 file' : 'Vault directory'
@@ -160,14 +161,32 @@ async function submit() {
         <div class="line">
           <input
             id="storage-path"
+            :aria-describedby="path.trim() ? 'path-status' : undefined"
+            :aria-invalid="!!inspection && !acceptable"
+            :aria-busy="!!path.trim() && !inspection"
             v-model="path"
             class="control mono"
             required
             :disabled="busy"
             placeholder="Path to vault"
           />
-          <button type="button" class="btn" :disabled="busy" @click="browse(true)">Folder…</button>
-          <button v-if="existing" type="button" class="btn" :disabled="busy" @click="browse(false)">
+          <button
+            type="button"
+            class="btn"
+            aria-label="Folder… Select vault directory"
+            :disabled="busy"
+            @click="browse(true)"
+          >
+            Folder…
+          </button>
+          <button
+            v-if="existing"
+            type="button"
+            class="btn"
+            aria-label="File… Select MBX1 file"
+            :disabled="busy"
+            @click="browse(false)"
+          >
             File…
           </button>
         </div>
@@ -177,10 +196,12 @@ async function submit() {
           class="inspection"
           :class="{ ok: acceptable, invalid: inspection && !acceptable }"
         >
-          {{ inspection ? inspection.error || hints[inspection.status] : 'Checking path…' }}
-          <span v-if="inspection && !acceptable">{{
-            existing ? 'Choose an existing vault.' : 'Choose a new or empty directory.'
-          }}</span>
+          <span id="path-status">
+            {{ inspection ? inspection.error || hints[inspection.status] : 'Checking path…' }}
+            <span v-if="inspection && !acceptable">{{
+              existing ? 'Choose an existing vault.' : 'Choose a new or empty directory.'
+            }}</span>
+          </span>
         </p>
       </div>
       <MountPathPicker

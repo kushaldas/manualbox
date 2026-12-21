@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAppStore } from '../stores/appStore'
 import KeyInput from './KeyInput.vue'
 import VaultSetupCard from './VaultSetupCard.vue'
@@ -11,6 +11,7 @@ const props = defineProps({ vault: { type: Object, required: true } })
 const store = useAppStore()
 const dialog = ref(null)
 const secret = ref('')
+const unlockInput = ref(null)
 const setup = ref({})
 const owner = ref(null)
 const error = ref('')
@@ -42,6 +43,12 @@ function clearSecret() {
   dialog.value = null
   owner.value = null
   secret.value = ''
+}
+
+async function cancelTakeover() {
+  clearSecret()
+  await nextTick()
+  unlockInput.value?.focus()
 }
 
 function changeCredential() {
@@ -106,7 +113,7 @@ function mount(forceTakeover) {
 <template>
   <header class="workspace-header">
     <div>
-      <h1>{{ vault.name }}</h1>
+      <h1 id="vault-title" tabindex="-1">{{ vault.name }}</h1>
       <p class="mono">{{ vault.vaultPath }}</p>
     </div>
     <button
@@ -118,11 +125,11 @@ function mount(forceTakeover) {
     </button>
   </header>
 
-  <section class="vault-panel stack" :aria-busy="busy">
+  <section class="vault-panel stack" aria-labelledby="vault-title" :aria-busy="busy">
     <div class="status-row">
       <div>
         <span class="marker" :class="{ mounted: vault.mounted }"></span>
-        <strong>{{
+        <strong aria-live="polite">{{
           busy ? 'Working…' : vault.mounted ? 'Mounted' : creating ? 'Set up vault' : 'Unmounted'
         }}</strong>
         <span v-if="vault.status === 'mbx2'" class="format mono">MBX2</span>
@@ -132,7 +139,12 @@ function mount(forceTakeover) {
         <span class="mono">{{ vault.mountPath }}</span>
       </div>
     </div>
-    <p v-if="!vault.mounted && !vault.credentialRecovery && hints[vault.status]" class="notice warning">
+    <p
+      v-if="!vault.mounted && !vault.credentialRecovery && hints[vault.status]"
+      id="vault-hint"
+      class="notice warning"
+      aria-live="polite"
+    >
       {{ hints[vault.status] }}
     </p>
     <p v-if="(error || vault.error) && !vault.credentialRecovery" class="notice error" role="alert">
@@ -158,7 +170,12 @@ function mount(forceTakeover) {
         Unmount
       </button>
     </div>
-    <form v-else-if="creating" class="stack" @submit.prevent="mount(false)">
+    <form
+      v-else-if="creating"
+      class="stack"
+      aria-label="Set up vault"
+      @submit.prevent="mount(false)"
+    >
       <VaultSetupCard
         :key="vault.status"
         :generate-key-fn="store.generateNewKey"
@@ -169,9 +186,16 @@ function mount(forceTakeover) {
         <button class="btn primary" :disabled="!valid">Create &amp; Mount</button>
       </div>
     </form>
-    <form v-else-if="canOpen" class="unlock" @submit.prevent="mount(false)">
+    <form
+      v-else-if="canOpen"
+      class="unlock"
+      aria-label="Unlock vault"
+      @submit.prevent="mount(false)"
+    >
       <KeyInput
+        ref="unlockInput"
         v-model="secret"
+        :described-by="hints[vault.status] ? 'vault-hint' : undefined"
         :monospace="vault.authMode === 'key'"
         :disabled="busy || !!owner"
         :label="
@@ -192,7 +216,7 @@ function mount(forceTakeover) {
       v-if="owner"
       :owner="owner"
       :disabled="!valid"
-      @cancel="clearSecret"
+      @cancel="cancelTakeover"
       @takeover="mount(true)"
     />
 

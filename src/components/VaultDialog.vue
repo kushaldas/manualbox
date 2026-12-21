@@ -13,11 +13,13 @@ onBeforeUnmount(() => dialog.value.close())
   <dialog
     ref="dialog"
     class="vault-dialog"
-    :aria-label="title"
+    aria-labelledby="dialog-title"
+    aria-modal="true"
+    :aria-busy="busy"
     @cancel.prevent="!busy && $emit('close')"
   >
     <header>
-      <h2>{{ title }}</h2>
+      <h2 id="dialog-title">{{ title }}</h2>
       <button
         type="button"
         class="close"

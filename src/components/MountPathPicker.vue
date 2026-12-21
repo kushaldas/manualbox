@@ -65,11 +65,11 @@ function switchWindowsMode(mode) {
       <label class="field-label" for="mount-path-input">
         {{ platform === 'windows' ? 'Mount Target' : 'Mount Directory' }}
       </label>
-      <div v-if="platform === 'windows'" class="mode-toggle">
+      <div v-if="platform === 'windows'" class="mode-toggle" role="group" aria-label="Mount type">
         <button
           type="button"
           class="mode-btn"
-          :class="{ active: mountMode === 'driveLetter' }"
+          :aria-pressed="mountMode === 'driveLetter'"
           :disabled="disabled"
           @click="switchWindowsMode('driveLetter')"
         >
@@ -78,7 +78,7 @@ function switchWindowsMode(mode) {
         <button
           type="button"
           class="mode-btn"
-          :class="{ active: mountMode === 'directory' }"
+          :aria-pressed="mountMode === 'directory'"
           :disabled="disabled"
           @click="switchWindowsMode('directory')"
         >
@@ -91,6 +91,7 @@ function switchWindowsMode(mode) {
       <select
         id="mount-path-input"
         class="select-input mono"
+        required
         :value="modelValue"
         :disabled="disabled"
         @change="$emit('update:modelValue', $event.target.value)"
@@ -110,6 +111,7 @@ function switchWindowsMode(mode) {
       <button
         type="button"
         class="browse-btn"
+        aria-label="Refresh available drives"
         :disabled="disabled"
         @click="$emit('refresh-drives')"
       >
@@ -121,6 +123,7 @@ function switchWindowsMode(mode) {
       <input
         id="mount-path-input"
         type="text"
+        required
         class="text-input mono"
         :value="modelValue"
         :placeholder="
@@ -131,7 +134,13 @@ function switchWindowsMode(mode) {
         :disabled="disabled"
         @input="$emit('update:modelValue', $event.target.value)"
       />
-      <button type="button" class="browse-btn" :disabled="disabled" @click="browseDirectory">
+      <button
+        type="button"
+        class="browse-btn"
+        aria-label="Browse… Select mount directory"
+        :disabled="disabled"
+        @click="browseDirectory"
+      >
         Browse…
       </button>
     </div>
@@ -176,9 +185,16 @@ function switchWindowsMode(mode) {
   cursor: pointer;
 }
 
-.mode-btn.active {
+.mode-btn[aria-pressed='true'] {
   background: var(--color-primary);
   color: #ffffff;
+}
+
+.mode-btn:focus-visible {
+  outline-offset: -3px;
+}
+.mode-btn[aria-pressed='true']:focus-visible {
+  outline-color: white;
 }
 
 .row {
@@ -192,7 +208,7 @@ function switchWindowsMode(mode) {
   min-width: 0;
   height: 40px;
   padding: 0 12px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-input-border);
   border-radius: var(--input-radius);
   background: #ffffff;
   color: var(--color-text);

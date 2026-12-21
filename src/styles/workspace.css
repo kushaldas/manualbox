@@ -98,6 +98,7 @@
 .main-shell .control {
   width: 100%;
   min-width: 0;
+  border-color: var(--color-input-border);
   padding: 0 12px;
 }
 .main-shell .field-label {
@@ -105,7 +106,7 @@
   font-size: 13px;
   font-weight: 600;
 }
-.main-shell .field-label .control,
+.main-shell .field-label + .control,
 .main-shell .field-label + .line {
   margin-top: 6px;
 }

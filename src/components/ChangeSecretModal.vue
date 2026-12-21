@@ -52,6 +52,7 @@ async function submit(forceTakeover) {
       </p>
       <KeyInput
         v-model="current"
+        autofocus
         :disabled="busy || !!owner"
         input-id="current-secret"
         :label="vault.authMode === 'key' ? 'Current key' : 'Current passphrase'"

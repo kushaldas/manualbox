@@ -34,13 +34,24 @@ watch(
         <button
           type="button"
           :aria-pressed="store.logFilter === 'selected'"
+          :disabled="!store.selectedVault"
           @click="store.logFilter = 'selected'"
         >
           Selected vault
         </button>
       </div>
     </div>
-    <div ref="container" class="log-scroll" tabindex="0" role="log">
+    <div
+      ref="container"
+      class="log-scroll"
+      tabindex="0"
+      role="log"
+      :aria-label="
+        store.logFilter === 'selected' && store.selectedVault
+          ? 'Activity for ' + store.selectedVault.name
+          : 'Activity for all vaults'
+      "
+    >
       <div v-if="!logs.length" class="log-empty">
         Mounts, saves and access requests will appear here.
       </div>
