@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+The debounce policy remains in use. [ADR 0006](0006-mbx2-chunked-disk-vault-and-multi-mount.md) replaces whole-vault persistence with journaled commits.
 
 ## Date
 

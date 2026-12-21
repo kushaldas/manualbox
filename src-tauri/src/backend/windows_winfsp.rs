@@ -1,20 +1,27 @@
+//! WinFsp callbacks. Capture a verified opener where WinFsp supplies the
+//! request PID and retain it with the inode. See ADR 0007 for attribution
+//! limits and the split between delete authorization and cleanup.
+
 #![cfg(windows)]
 
 use std::ffi::c_void;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use widestring::U16CStr;
+use windows::Wdk::Storage::FileSystem::{
+    FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+};
 use windows::Win32::Foundation::{
-    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY,
+    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL,
     STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_IO_DEVICE_ERROR, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_NOT_FOUND,
 };
 use windows::Win32::Storage::FileSystem::{
     GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
 };
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -24,17 +31,12 @@ use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, Result as FspResult};
 use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
-use crate::access::AccessController;
+use super::operations::{caller, Error, Operations};
+use crate::access::{AccessController, AccessOp, Entry, Policy};
 use crate::backend::{MountMode, PrereqStatus};
+use crate::process::ProcessInfo;
 use crate::saver::VaultSaver;
 use crate::vfs::{AttrChanges, Node, NodeType, Timestamp, Vfs, VfsError, ROOT_INO};
-
-const FSP_CLEANUP_DELETE: u32 = 0x01;
-const FSP_CLEANUP_SET_ALLOCATION_SIZE: u32 = 0x02;
-const FSP_CLEANUP_SET_ARCHIVE_BIT: u32 = 0x10;
-const FSP_CLEANUP_SET_LAST_ACCESS_TIME: u32 = 0x20;
-const FSP_CLEANUP_SET_LAST_WRITE_TIME: u32 = 0x40;
-const FSP_CLEANUP_SET_CHANGE_TIME: u32 = 0x80;
 
 pub struct WindowsMountHandle {
     mount_display: String,
@@ -90,6 +92,13 @@ pub fn list_available_drive_letters() -> Vec<String> {
     free
 }
 
+fn op_error(err: Error) -> FspError {
+    match err {
+        Error::Denied => STATUS_ACCESS_DENIED.into(),
+        Error::Vfs(err) => vfs_err_to_fsp(err),
+    }
+}
+
 fn vfs_err_to_fsp(err: VfsError) -> FspError {
     match err {
         VfsError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND.into(),
@@ -98,7 +107,8 @@ fn vfs_err_to_fsp(err: VfsError) -> FspError {
         VfsError::IsDir => STATUS_FILE_IS_A_DIRECTORY.into(),
         VfsError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY.into(),
         VfsError::InvalidArgument(_) => STATUS_INVALID_PARAMETER.into(),
-        VfsError::Serialization(_) => STATUS_ACCESS_DENIED.into(),
+        VfsError::NoSpace => STATUS_DISK_FULL.into(),
+        VfsError::Io(_) | VfsError::Serialization(_) => STATUS_IO_DEVICE_ERROR.into(),
     }
 }
 
@@ -114,12 +124,7 @@ fn fill_file_info(node: &Node, info: &mut FileInfo) {
     }
 
     let size = node.size();
-    let alloc = if size == 0 {
-        0
-    } else {
-        ((size + 4095) / 4096) * 4096
-    };
-
+    let alloc = size.div_ceil(4096).saturating_mul(4096);
     info.file_attributes = attrs;
     info.reparse_tag = 0;
     info.file_size = size;
@@ -139,17 +144,15 @@ fn current_operation_pid() -> u32 {
 
 pub struct WinFspFileContext {
     ino: u64,
-    is_dir: bool,
-    opener_pid: u32,
+    // WinFsp cannot report a PID for most I/O callbacks. Duplicated
+    // handles are attributed to the process which opened the file.
+    opener: ProcessInfo,
     delete_on_close: AtomicBool,
     dir_buffer: DirBuffer,
 }
 
 pub struct ManualBoxWinFsp {
-    vfs: Arc<RwLock<Vfs>>,
-    saver: Arc<VaultSaver>,
-    access: Arc<AccessController>,
-    mount_root: PathBuf,
+    ops: Operations,
 }
 
 impl ManualBoxWinFsp {
@@ -160,10 +163,7 @@ impl ManualBoxWinFsp {
         mount_root: PathBuf,
     ) -> Self {
         Self {
-            vfs,
-            saver,
-            access,
-            mount_root,
+            ops: Operations::new(vfs, saver, access, mount_root),
         }
     }
 
@@ -172,20 +172,36 @@ impl ManualBoxWinFsp {
             .map_err(|_| FspError::from(STATUS_INVALID_PARAMETER))
     }
 
-    fn authorize_read(&self, context: &WinFspFileContext) -> FspResult<()> {
-        if context.is_dir {
-            return Ok(());
+    fn entry(&self, path: &str) -> FspResult<Entry> {
+        let (parent, name) = self
+            .ops
+            .vfs
+            .read()
+            .unwrap()
+            .resolve_parent_and_name(path)
+            .map_err(vfs_err_to_fsp)?;
+        self.ops.entry(parent, &name).map_err(op_error)
+    }
+
+    fn file_access(
+        &self,
+        ctx: &WinFspFileContext,
+        op: AccessOp,
+    ) -> FspResult<std::sync::RwLockReadGuard<'_, Policy>> {
+        let grant = self
+            .ops
+            .file_grant(ctx.ino, &ctx.opener, op)
+            .map_err(op_error)?;
+        self.ops.enter(&[grant]).map_err(op_error)
+    }
+
+    fn check_deletable(vfs: &Vfs, ino: u64) -> Result<(), VfsError> {
+        if let crate::vfs::NodeKind::Directory { children, .. } = &vfs.get_node(ino)?.kind {
+            if !children.is_empty() {
+                return Err(VfsError::NotEmpty);
+            }
         }
-        let display_path = {
-            let vfs = self.vfs.read().unwrap();
-            vfs.display_path(context.ino, &self.mount_root)
-                .unwrap_or_else(|| self.mount_root.to_string_lossy().to_string())
-        };
-        if self.access.authorize(context.ino, display_path, context.opener_pid) {
-            Ok(())
-        } else {
-            Err(STATUS_ACCESS_DENIED.into())
-        }
+        Ok(())
     }
 }
 
@@ -199,7 +215,7 @@ impl FileSystemContext for ManualBoxWinFsp {
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
         let path = Self::path_str(file_name)?;
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         let node = vfs.lookup_path(&path).map_err(vfs_err_to_fsp)?;
         let mut attrs = if node.node_type() == NodeType::Directory {
             FILE_ATTRIBUTE_DIRECTORY.0
@@ -224,24 +240,39 @@ impl FileSystemContext for ManualBoxWinFsp {
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let path = Self::path_str(file_name)?;
-        let opener_pid = current_operation_pid();
-        let vfs = self.vfs.read().unwrap();
-        let node = vfs.lookup_path(&path).map_err(vfs_err_to_fsp)?;
-        let is_dir = node.node_type() == NodeType::Directory;
-
-        if (create_options & FILE_DIRECTORY_FILE.0) != 0 && !is_dir {
-            return Err(STATUS_NOT_A_DIRECTORY.into());
-        }
-        if (create_options & FILE_NON_DIRECTORY_FILE.0) != 0 && is_dir {
-            return Err(STATUS_FILE_IS_A_DIRECTORY.into());
-        }
-
-        fill_file_info(node, file_info.as_mut());
+        let opener = caller(current_operation_pid()).map_err(op_error)?;
+        let delete = create_options & FILE_DELETE_ON_CLOSE.0 != 0;
+        let open = |vfs: &mut Vfs| {
+            let node = vfs.lookup_path(&path)?;
+            let ino = node.ino;
+            let is_dir = node.node_type() == NodeType::Directory;
+            if (create_options & FILE_DIRECTORY_FILE.0) != 0 && !is_dir {
+                return Err(VfsError::NotDir);
+            }
+            if (create_options & FILE_NON_DIRECTORY_FILE.0) != 0 && is_dir {
+                return Err(VfsError::IsDir);
+            }
+            if delete {
+                Self::check_deletable(vfs, ino)?;
+            }
+            fill_file_info(node, file_info.as_mut());
+            vfs.retain_open(ino)?;
+            Ok(ino)
+        };
+        // FILE_DELETE_ON_CLOSE bypasses SetDelete. Check before retaining
+        // the handle, when we can still return a denial to the caller.
+        let ino = if delete {
+            let entry = self.entry(&path)?;
+            self.ops.delete(&entry, &opener, open).map_err(op_error)?
+        } else {
+            let _permit = self.ops.enter(&[]).map_err(op_error)?;
+            let mut open = open;
+            open(&mut self.ops.vfs.write().unwrap()).map_err(vfs_err_to_fsp)?
+        };
         Ok(WinFspFileContext {
-            ino: node.ino,
-            is_dir,
-            opener_pid,
-            delete_on_close: AtomicBool::new(false),
+            ino,
+            opener,
+            delete_on_close: AtomicBool::new(delete),
             dir_buffer: DirBuffer::new(),
         })
     }
@@ -259,70 +290,59 @@ impl FileSystemContext for ManualBoxWinFsp {
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let path = Self::path_str(file_name)?;
-        let opener_pid = current_operation_pid();
-        let is_dir = (create_options & FILE_DIRECTORY_FILE.0) != 0;
-
-        let node = {
-            let mut vfs = self.vfs.write().unwrap();
-            let (parent, leaf) = vfs.resolve_parent_and_name(&path).map_err(vfs_err_to_fsp)?;
-            let mut created = if is_dir {
-                vfs.mkdir(parent, &leaf, 0o755, 0, 0)
-            } else {
-                vfs.create_file(parent, &leaf, 0o644, 0, 0)
-            }
-            .map_err(vfs_err_to_fsp)?;
-
-            if (file_attributes & FILE_ATTRIBUTE_READONLY.0) != 0 {
-                created = vfs
-                    .setattr(
+        let opener = caller(current_operation_pid()).map_err(op_error)?;
+        let delete = create_options & FILE_DELETE_ON_CLOSE.0 != 0;
+        let is_dir = create_options & FILE_DIRECTORY_FILE.0 != 0;
+        let entry = self.entry(&path)?;
+        let node = self
+            .ops
+            .create(&entry, &opener, true, delete, || {
+                let created = if is_dir {
+                    self.ops
+                        .vfs
+                        .write()
+                        .unwrap()
+                        .mkdir(entry.parent, &entry.name, 0o755, 0, 0)?
+                } else {
+                    self.ops
+                        .saver
+                        .create_file(entry.parent, &entry.name, 0o644, 0, 0)?
+                };
+                if file_attributes & FILE_ATTRIBUTE_READONLY.0 != 0 {
+                    let node = self.ops.vfs.write().unwrap().setattr(
                         created.ino,
                         AttrChanges {
                             readonly: Some(true),
                             ..Default::default()
                         },
-                    )
-                    .map_err(vfs_err_to_fsp)?;
-            }
-            created
-        };
-
-        self.saver.notify_dirty();
+                    )?;
+                    self.ops.saver.notify_dirty();
+                    Ok(node)
+                } else {
+                    Ok(created)
+                }
+            })
+            .map_err(op_error)?;
         fill_file_info(&node, file_info.as_mut());
         Ok(WinFspFileContext {
             ino: node.ino,
-            is_dir,
-            opener_pid,
-            delete_on_close: AtomicBool::new(false),
+            opener,
+            delete_on_close: AtomicBool::new(delete),
             dir_buffer: DirBuffer::new(),
         })
     }
 
-    fn close(&self, _context: Self::FileContext) {}
+    fn close(&self, context: Self::FileContext) {
+        self.ops.release(context.ino);
+    }
 
     fn cleanup(&self, context: &Self::FileContext, file_name: Option<&U16CStr>, flags: u32) {
-        if (flags & FSP_CLEANUP_DELETE) != 0 || context.delete_on_close.load(Ordering::SeqCst) {
-            if let Some(name) = file_name {
-                if let Ok(path) = Self::path_str(name) {
-                    let mut vfs = self.vfs.write().unwrap();
-                    if let Ok((parent, leaf)) = vfs.resolve_parent_and_name(&path) {
-                        if vfs.remove_any(parent, &leaf).is_ok() {
-                            drop(vfs);
-                            self.saver.notify_dirty();
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        if (flags
-            & (FSP_CLEANUP_SET_ALLOCATION_SIZE
-                | FSP_CLEANUP_SET_ARCHIVE_BIT
-                | FSP_CLEANUP_SET_LAST_ACCESS_TIME
-                | FSP_CLEANUP_SET_LAST_WRITE_TIME
-                | FSP_CLEANUP_SET_CHANGE_TIME))
-            != 0
+        if flags & (winfsp_sys::FspCleanupDelete as u32) != 0
+            && context.delete_on_close.swap(false, Ordering::SeqCst)
         {
-            self.saver.notify_dirty();
+            if let Some(path) = file_name.and_then(|name| Self::path_str(name).ok()) {
+                self.ops.cleanup_delete(&path, context.ino);
+            }
         }
     }
 
@@ -331,9 +351,12 @@ impl FileSystemContext for ManualBoxWinFsp {
         context: Option<&Self::FileContext>,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        let _ = self.saver.flush_now();
+        self.ops
+            .saver
+            .flush_now()
+            .map_err(|_| FspError::from(STATUS_IO_DEVICE_ERROR))?;
         if let Some(ctx) = context {
-            let vfs = self.vfs.read().unwrap();
+            let vfs = self.ops.vfs.read().unwrap();
             if let Ok(node) = vfs.get_node(ctx.ino) {
                 fill_file_info(node, file_info);
             }
@@ -346,7 +369,7 @@ impl FileSystemContext for ManualBoxWinFsp {
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         let node = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?;
         fill_file_info(node, file_info);
         Ok(())
@@ -369,43 +392,32 @@ impl FileSystemContext for ManualBoxWinFsp {
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        let node = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.truncate(context.ino, 0).map_err(vfs_err_to_fsp)?;
-            let readonly = if replace_file_attributes {
-                Some((file_attributes & FILE_ATTRIBUTE_READONLY.0) != 0)
-            } else if (file_attributes & FILE_ATTRIBUTE_READONLY.0) != 0 {
-                Some(true)
-            } else {
-                None
-            };
-            vfs.setattr(
+        let _permit = self.file_access(context, AccessOp::Write)?;
+        let read_only = file_attributes & FILE_ATTRIBUTE_READONLY.0 != 0;
+        let readonly = (replace_file_attributes || read_only).then_some(read_only);
+        let node = self
+            .ops
+            .saver
+            .setattr(
                 context.ino,
                 AttrChanges {
+                    size: Some(0),
                     readonly,
                     ..Default::default()
                 },
             )
-            .map_err(vfs_err_to_fsp)?
-        };
-        self.saver.notify_dirty();
+            .map_err(vfs_err_to_fsp)?;
         fill_file_info(&node, file_info);
         Ok(())
     }
 
-    fn read(
-        &self,
-        context: &Self::FileContext,
-        buffer: &mut [u8],
-        offset: u64,
-    ) -> FspResult<u32> {
-        self.authorize_read(context)?;
-
-        let data = {
-            let vfs = self.vfs.read().unwrap();
-            vfs.read(context.ino, offset, buffer.len())
-                .map_err(vfs_err_to_fsp)?
-        };
+    fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> FspResult<u32> {
+        let _permit = self.file_access(context, AccessOp::Read)?;
+        let data = self
+            .ops
+            .saver
+            .read(context.ino, offset, buffer.len())
+            .map_err(vfs_err_to_fsp)?;
         if data.is_empty() {
             return Err(STATUS_END_OF_FILE.into());
         }
@@ -422,29 +434,21 @@ impl FileSystemContext for ManualBoxWinFsp {
         constrained_io: bool,
         file_info: &mut FileInfo,
     ) -> FspResult<u32> {
-        let (written, node) = {
-            let mut vfs = self.vfs.write().unwrap();
-            let current_size = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?.size();
-            let effective_offset = if write_to_eof { current_size } else { offset };
-            let slice = if constrained_io {
-                if effective_offset >= current_size {
-                    let node = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?.clone();
-                    fill_file_info(&node, file_info);
-                    return Ok(0);
-                }
-                let max_len = (current_size - effective_offset) as usize;
-                &buffer[..buffer.len().min(max_len)]
-            } else {
-                buffer
-            };
-            let n = vfs
-                .write(context.ino, effective_offset, slice)
-                .map_err(vfs_err_to_fsp)?;
-            let node = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?.clone();
-            (n, node)
+        let _permit = self.file_access(context, AccessOp::Write)?;
+        let written = if constrained_io && write_to_eof {
+            0
+        } else if constrained_io {
+            self.ops
+                .saver
+                .write_constrained(context.ino, offset, buffer)
+                .map_err(vfs_err_to_fsp)?
+        } else {
+            self.ops
+                .saver
+                .write(context.ino, (!write_to_eof).then_some(offset), buffer)
+                .map_err(vfs_err_to_fsp)?
         };
-        self.saver.notify_dirty();
-        fill_file_info(&node, file_info);
+        self.get_file_info(context, file_info)?;
         Ok(written as u32)
     }
 
@@ -456,7 +460,7 @@ impl FileSystemContext for ManualBoxWinFsp {
         buffer: &mut [u8],
     ) -> FspResult<u32> {
         if let Ok(lock) = context.dir_buffer.acquire(marker.is_none(), None) {
-            let vfs = self.vfs.read().unwrap();
+            let vfs = self.ops.vfs.read().unwrap();
             let current = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?;
             let parent_ino = match &current.kind {
                 crate::vfs::NodeKind::Directory { parent, .. } => *parent,
@@ -492,24 +496,26 @@ impl FileSystemContext for ManualBoxWinFsp {
 
     fn rename(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> FspResult<()> {
-        let old_path = Self::path_str(file_name)?;
-        let new_path = Self::path_str(new_file_name)?;
-        {
-            let mut vfs = self.vfs.write().unwrap();
-            let (old_parent, old_leaf) =
-                vfs.resolve_parent_and_name(&old_path).map_err(vfs_err_to_fsp)?;
-            let (new_parent, new_leaf) =
-                vfs.resolve_parent_and_name(&new_path).map_err(vfs_err_to_fsp)?;
-            vfs.rename(old_parent, &old_leaf, new_parent, &new_leaf, replace_if_exists)
-                .map_err(vfs_err_to_fsp)?;
+        let from = self.entry(&Self::path_str(file_name)?)?;
+        let to = self.entry(&Self::path_str(new_file_name)?)?;
+        if from.ino != Some(context.ino) {
+            return Err(STATUS_ACCESS_DENIED.into());
         }
-        self.saver.notify_dirty();
-        Ok(())
+        // When the destination is absent WinFsp may omit the request PID.
+        let pid = current_operation_pid();
+        let process = if pid == 0 {
+            context.opener.clone()
+        } else {
+            caller(pid).map_err(op_error)?
+        };
+        self.ops
+            .rename(&from, &to, replace_if_exists, &process)
+            .map_err(op_error)
     }
 
     fn set_basic_info(
@@ -522,6 +528,7 @@ impl FileSystemContext for ManualBoxWinFsp {
         change_time: u64,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
+        let _permit = self.ops.enter(&[]).map_err(op_error)?;
         let changes = AttrChanges {
             readonly: if file_attributes != u32::MAX && file_attributes != 0 {
                 Some((file_attributes & FILE_ATTRIBUTE_READONLY.0) != 0)
@@ -538,10 +545,10 @@ impl FileSystemContext for ManualBoxWinFsp {
         };
 
         let node = {
-            let mut vfs = self.vfs.write().unwrap();
+            let mut vfs = self.ops.vfs.write().unwrap();
             vfs.setattr(context.ino, changes).map_err(vfs_err_to_fsp)?
         };
-        self.saver.notify_dirty();
+        self.ops.saver.notify_dirty();
         fill_file_info(&node, file_info);
         Ok(())
     }
@@ -549,24 +556,27 @@ impl FileSystemContext for ManualBoxWinFsp {
     fn set_delete(
         &self,
         context: &Self::FileContext,
-        _file_name: &U16CStr,
+        file_name: &U16CStr,
         delete_file: bool,
     ) -> FspResult<()> {
-        if delete_file {
-            if context.ino == ROOT_INO {
-                return Err(STATUS_CANNOT_DELETE.into());
-            }
-            let vfs = self.vfs.read().unwrap();
-            if let Ok(node) = vfs.get_node(context.ino) {
-                if let crate::vfs::NodeKind::Directory { children, .. } = &node.kind {
-                    if !children.is_empty() {
-                        return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
-                    }
-                }
-            }
+        if !delete_file {
+            context.delete_on_close.store(false, Ordering::SeqCst);
+            return Ok(());
         }
-        context.delete_on_close.store(delete_file, Ordering::SeqCst);
-        Ok(())
+        if context.ino == ROOT_INO {
+            return Err(STATUS_CANNOT_DELETE.into());
+        }
+        let entry = self.entry(&Self::path_str(file_name)?)?;
+        if entry.ino != Some(context.ino) {
+            return Err(STATUS_CANNOT_DELETE.into());
+        }
+        self.ops
+            .delete(&entry, &context.opener, |vfs| {
+                Self::check_deletable(vfs, context.ino)?;
+                context.delete_on_close.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .map_err(op_error)
     }
 
     fn set_file_size(
@@ -576,26 +586,27 @@ impl FileSystemContext for ManualBoxWinFsp {
         set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> FspResult<()> {
-        let node = {
-            let mut vfs = self.vfs.write().unwrap();
-            if !set_allocation_size {
-                vfs.truncate(context.ino, new_size).map_err(vfs_err_to_fsp)?;
-            } else {
-                let current = vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?.size();
-                if new_size < current {
-                    vfs.truncate(context.ino, new_size).map_err(vfs_err_to_fsp)?;
-                }
-            }
-            vfs.get_node(context.ino).map_err(vfs_err_to_fsp)?.clone()
-        };
-        self.saver.notify_dirty();
+        let _permit = self.file_access(context, AccessOp::Write)?;
+        let node = if set_allocation_size {
+            self.ops.saver.shrink_to(context.ino, new_size)
+        } else {
+            self.ops.saver.setattr(
+                context.ino,
+                AttrChanges {
+                    size: Some(new_size),
+                    ..Default::default()
+                },
+            )
+        }
+        .map_err(vfs_err_to_fsp)?;
         fill_file_info(&node, file_info);
         Ok(())
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> FspResult<()> {
-        out_volume_info.total_size = 4 * 1024 * 1024 * 1024;
-        out_volume_info.free_size = 4 * 1024 * 1024 * 1024;
+        let (total, available) = crate::migration::disk_space(self.ops.saver.vault_dir())?;
+        out_volume_info.total_size = total;
+        out_volume_info.free_size = available;
         out_volume_info.set_volume_label("ManualBox");
         Ok(())
     }
@@ -619,7 +630,10 @@ pub fn mount_windows(
             let clean = trimmed.trim_end_matches(['\\', '/']).to_uppercase();
             let drive = if clean.len() == 1 && clean.chars().all(|c| c.is_ascii_alphabetic()) {
                 format!("{clean}:")
-            } else if clean.len() == 2 && clean.ends_with(':') {
+            } else if clean.len() == 2
+                && clean.as_bytes()[0].is_ascii_alphabetic()
+                && clean.ends_with(':')
+            {
                 clean
             } else {
                 return Err(format!(
@@ -684,8 +698,12 @@ pub fn mount_windows(
         .filesystem_name("ManualBox");
 
     let fs_ctx = ManualBoxWinFsp::new(vfs, saver, access, mount_root);
-    let mut host = FileSystemHost::new(params, fs_ctx)
-        .map_err(|e| format!("Failed to initialize WinFsp host: {e:?}"))?;
+    let mut host = FileSystemHost::<ManualBoxWinFsp>::new(params, fs_ctx).map_err(|e| {
+        if let Some(dir) = &recreate_empty_dir {
+            let _ = fs::create_dir(dir);
+        }
+        format!("Failed to initialize WinFsp host: {e:?}")
+    })?;
 
     if let Err(e) = host.mount(normalized_target.as_str()) {
         if let Some(dir) = recreate_empty_dir {

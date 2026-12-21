@@ -1,124 +1,157 @@
-use serde::Serialize;
+//! Resolve native request IDs to a process instance. Any failure to
+//! identify the executable or start time prevents an approval.
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+use std::path::PathBuf;
+
+/// A PID may be reused while a timed grant is still valid. The executable is
+/// also part of the identity because exec can retain both PID and start time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProcessInfo {
     pub pid: u32,
-    pub name: String,
-    pub exe_path: Option<String>,
+    pub exe_path: PathBuf,
+    pub started: u64,
+    #[cfg(unix)]
+    executable_id: (u64, u64),
+}
+
+impl ProcessInfo {
+    pub fn name(&self) -> String {
+        self.exe_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    pub fn is_current(&self) -> bool {
+        lookup_process(self.pid).as_ref() == Some(self)
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub fn lookup_process(pid: u32) -> Option<ProcessInfo> {
-    if pid == 0 {
-        return None;
-    }
-    let comm_path = format!("/proc/{pid}/comm");
-    let name = std::fs::read_to_string(comm_path).ok()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The parenthesized comm field can itself contain spaces and parentheses.
+    let tail = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
+    std::str::from_utf8(tail)
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
-    Some(ProcessInfo {
-        pid,
-        name,
-        exe_path,
-    })
 }
 
 #[cfg(target_os = "macos")]
+fn start_time(pid: u32) -> Option<u64> {
+    use libproc::libproc::{bsd_info::BSDInfo, proc_pid::pidinfo};
+    let info = pidinfo::<BSDInfo>(pid.try_into().ok()?, 0).ok()?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn lookup_process(pid: u32) -> Option<ProcessInfo> {
+    use std::os::unix::fs::MetadataExt;
     if pid == 0 {
         return None;
     }
-    let pid_i32 = i32::try_from(pid).ok()?;
-    let name = libproc::libproc::proc_pid::name(pid_i32).ok()?;
-    if name.is_empty() {
-        return None;
-    }
-    let exe_path = libproc::libproc::proc_pid::pidpath(pid_i32).ok();
-    Some(ProcessInfo {
+    // FUSE on Linux can provide a thread ID. Bind the decision to its
+    // thread group so requests from sibling threads share the same grant.
+    #[cfg(target_os = "linux")]
+    let pid = {
+        let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+        let tgid = status
+            .split(|b| *b == b'\n')
+            .find_map(|line| line.strip_prefix(b"Tgid:"))?;
+        std::str::from_utf8(tgid).ok()?.trim().parse().ok()?
+    };
+    let started = start_time(pid)?;
+    #[cfg(target_os = "linux")]
+    let (exe_path, metadata) = {
+        let path = format!("/proc/{pid}/exe");
+        (
+            std::fs::read_link(&path).ok()?,
+            std::fs::metadata(path).ok()?,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let (exe_path, metadata) = {
+        let path = PathBuf::from(libproc::libproc::proc_pid::pidpath(pid.try_into().ok()?).ok()?);
+        let metadata = std::fs::metadata(&path).ok()?;
+        (path, metadata)
+    };
+    (start_time(pid)? == started).then_some(ProcessInfo {
         pid,
-        name,
         exe_path,
+        started,
+        executable_id: (metadata.dev(), metadata.ino()),
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 pub fn lookup_process(pid: u32) -> Option<ProcessInfo> {
-    use std::path::Path;
+    use std::os::windows::ffi::OsStringExt;
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-
     if pid == 0 {
         return None;
     }
-
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // Both queries use the same process handle, even if the PID is recycled.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
+        let path = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
+            PWSTR(buffer.as_mut_ptr()),
             &mut len,
-        )
-        .is_ok();
+        );
+        let times = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user);
         let _ = CloseHandle(handle);
-
-        if !ok || len == 0 {
-            return Some(ProcessInfo {
-                pid,
-                name: format!("PID {pid}"),
-                exe_path: None,
-            });
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let name = Path::new(&full)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| full.clone());
-        Some(ProcessInfo {
-            pid,
-            name,
-            exe_path: Some(full),
-        })
+        path.ok()?;
+        times.ok()?;
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn lookup_process(pid: u32) -> Option<ProcessInfo> {
-    if pid == 0 {
+    if len == 0 || exit.dwHighDateTime != 0 || exit.dwLowDateTime != 0 {
         return None;
     }
     Some(ProcessInfo {
         pid,
-        name: format!("PID {pid}"),
-        exe_path: None,
+        exe_path: std::ffi::OsString::from_wide(&buffer[..len as usize]).into(),
+        started: (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime),
     })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn lookup_process(_pid: u32) -> Option<ProcessInfo> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    #[cfg(target_os = "linux")]
     #[test]
-    fn can_lookup_current_process() {
-        let pid = std::process::id();
-        let info = lookup_process(pid).expect("current process should be resolvable");
-        assert_eq!(info.pid, pid);
-        assert!(!info.name.is_empty());
+    fn resolves_fuse_thread_id_to_process() {
+        let thread_id = unsafe { libc::gettid() } as u32;
+        assert_eq!(
+            lookup_process(thread_id),
+            lookup_process(std::process::id())
+        );
     }
 
     #[test]
-    fn pid_zero_returns_none() {
+    fn checks_identity_not_just_pid() {
         assert!(lookup_process(0).is_none());
+        let mut info = lookup_process(std::process::id()).unwrap();
+        assert!(info.is_current());
+        info.started += 1;
+        assert!(!info.is_current());
+        info.started -= 1;
+        info.exe_path.push("different");
+        assert!(!info.is_current());
     }
 }

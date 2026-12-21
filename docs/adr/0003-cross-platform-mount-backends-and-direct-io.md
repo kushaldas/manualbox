@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR 0007](0007-session-grants-and-mutation-approval.md) updates request authorization and handle lifetimes.
 
 ## Date
 

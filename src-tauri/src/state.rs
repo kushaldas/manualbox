@@ -1,44 +1,256 @@
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-
-use chrono::Local;
-use serde::Serialize;
-use tauri::{AppHandle, Emitter};
-
+//! Runtime session ownership and the shared activity feed.
+//!
+//! The sessions mutex protects only reservations. A command checks out the
+//! active session, leaving its paths reserved while it performs blocking work.
+//! Other vaults can proceed, and the tray still sees a closing mount.
 use crate::access::AccessController;
 use crate::backend::MountedHandle;
 use crate::prompt::PromptManager;
+use crate::registry::{VaultConfig, VaultPaths, VaultRegistry};
 use crate::saver::VaultSaver;
-
-const MAX_LOG_ENTRIES: usize = 500;
+use crate::vault_lock::VaultLock;
+use chrono::Local;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
-    pub timestamp: String,
-    pub level: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MountStatePayload {
-    pub mounted: bool,
-    pub mount_path: Option<String>,
+    timestamp: String,
+    level: String,
+    message: String,
+    vault_id: String,
+    vault_name: String,
 }
 
 pub struct ActiveSession {
-    pub handle: MountedHandle,
+    pub handle: Option<MountedHandle>,
     pub saver: Arc<VaultSaver>,
     pub access: Arc<AccessController>,
-    pub mount_path: String,
-    pub storage_path: PathBuf,
+    pub _lock: VaultLock,
+}
+
+impl ActiveSession {
+    /// Keep ownership after a failed flush. Some OS unmount APIs consume their
+    /// handle even on error, so a retry can still finish the final save.
+    pub fn close(&mut self) -> Result<(), String> {
+        self.access.close();
+        if let Err(e) = self.saver.flush_now() {
+            if self.handle.is_some() {
+                self.access.resume();
+            }
+            return Err(format!("Save failed before unmount: {e}"));
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.unmount()?;
+        }
+        // fuser can report EBUSY after lazy detach. The session thread
+        // still holds its own AccessController until the last handle closes.
+        // On retry, keep the vault locked while those callbacks can run.
+        if Arc::get_mut(&mut self.access).is_none() {
+            return Err("The mount is still in use. Close open files and retry unmount.".into());
+        }
+        self.saver.shutdown()
+    }
+}
+
+struct Slot {
+    paths: Option<VaultPaths>,
+    // Pin registration for the lifetime of a mount. A registry edit in
+    // another process must not remove our ability to save or unmount.
+    mounted: Option<VaultConfig>,
+    session: Option<ActiveSession>,
+    busy: bool,
 }
 
 pub struct AppState {
-    pub session: Mutex<Option<ActiveSession>>,
-    pub logs: Mutex<Vec<LogEntry>>,
-    prompt_manager: OnceLock<Arc<PromptManager>>,
+    registry: Mutex<Result<VaultRegistry, String>>,
+    sessions: Mutex<BTreeMap<String, Slot>>,
+    logs: Mutex<Vec<LogEntry>>,
+    pub prompt_manager: OnceLock<Arc<PromptManager>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self::with_registry(VaultRegistry::load())
+    }
+
+    fn with_registry(registry: Result<VaultRegistry, String>) -> Self {
+        Self {
+            registry: Mutex::new(registry),
+            sessions: Mutex::default(),
+            logs: Mutex::default(),
+            prompt_manager: OnceLock::new(),
+        }
+    }
+
+    pub fn registry<T>(
+        &self,
+        f: impl FnOnce(&mut VaultRegistry) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut r = self.registry.lock().unwrap();
+        if r.is_err() {
+            *r = VaultRegistry::load();
+        }
+        f(r.as_mut().map_err(|e| e.clone())?)
+    }
+
+    pub fn is_mounted(&self) -> bool {
+        !self.sessions.lock().unwrap().is_empty()
+    }
+
+    pub fn status(&self, id: &str) -> (bool, bool) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| (s.mounted.is_some(), s.busy))
+            .unwrap_or_default()
+    }
+
+    pub fn mounted(&self) -> Vec<(String, String, String)> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, slot)| {
+                slot.mounted
+                    .as_ref()
+                    .map(|c| (id.clone(), c.name.clone(), c.mount_path.clone()))
+            })
+            .collect()
+    }
+
+    /// Keep a live mount visible even if a different process removed or
+    /// retargeted its registration since this instance started.
+    pub fn vaults(&self) -> Result<Vec<VaultConfig>, String> {
+        let mut configs = self.registry(|r| Ok(r.vaults.clone()))?;
+        for c in self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.mounted.as_ref())
+        {
+            if let Some(existing) = configs.iter_mut().find(|v| v.id == c.id) {
+                *existing = c.clone();
+            } else {
+                configs.push(c.clone());
+            }
+        }
+        Ok(configs)
+    }
+
+    /// Serialize lifecycle changes per registry ID. Config is read after
+    /// reserving the ID to avoid racing a removal or mount-target edit.
+    pub fn run<T, E: From<String>>(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        op: impl FnOnce(&mut VaultConfig, &mut Option<ActiveSession>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = self.with_session(id, op);
+        self.changed(app, id);
+        result
+    }
+
+    /// The reservation outlives the mutex guard. In particular, a slow
+    /// unlock must not prevent a different mount from flushing or closing.
+    fn with_session<T, E: From<String>>(
+        &self,
+        id: &str,
+        op: impl FnOnce(&mut VaultConfig, &mut Option<ActiveSession>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (mut session, pinned) = {
+            let mut slots = self.sessions.lock().unwrap();
+            let slot = slots.entry(id.into()).or_insert_with(|| Slot {
+                paths: None,
+                session: None,
+                mounted: None,
+                busy: false,
+            });
+            if slot.busy {
+                return Err(String::from("This vault is busy.").into());
+            }
+            slot.busy = true;
+            (slot.session.take(), slot.mounted.clone())
+        };
+        let mut config = match pinned {
+            Some(c) => Ok(c),
+            None => self.registry(|r| r.get(id)),
+        };
+        let result = match &mut config {
+            Ok(c) => op(c, &mut session),
+            Err(err) => Err(err.clone().into()),
+        };
+        {
+            let mut slots = self.sessions.lock().unwrap();
+            if let Some(active) = session {
+                let slot = slots.get_mut(id).unwrap();
+                if let Ok(mut c) = config {
+                    c.existing = true;
+                    slot.mounted = Some(c);
+                }
+                slot.session = Some(active);
+                slot.busy = false;
+            } else {
+                slots.remove(id);
+            }
+        }
+        result
+    }
+
+    pub fn reserve(&self, c: &VaultConfig) -> Result<(), String> {
+        let paths = c.paths()?;
+        let mut slots = self.sessions.lock().unwrap();
+        for (id, slot) in slots.iter() {
+            if id != &c.id {
+                if let Some(other) = &slot.paths {
+                    paths.check_conflict(other)?;
+                }
+            }
+        }
+        let slot = slots.get_mut(&c.id).ok_or("Missing vault reservation")?;
+        slot.paths = Some(paths);
+        Ok(())
+    }
+
+    pub fn changed(&self, app: &AppHandle, id: &str) {
+        let _ = app.emit("mount-state-changed", serde_json::json!({"vaultId":id}));
+        crate::refresh_tray_menu(app);
+    }
+
+    pub fn logs_snapshot(&self) -> Vec<LogEntry> {
+        self.logs.lock().unwrap().clone()
+    }
+
+    pub fn log(&self, app: &AppHandle, c: &VaultConfig, level: &str, message: impl Into<String>) {
+        let name = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&c.id)
+            .and_then(|s| s.mounted.as_ref())
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| c.name.clone());
+        let entry = LogEntry {
+            timestamp: Local::now().format("%H:%M:%S").to_string(),
+            level: level.into(),
+            message: message.into(),
+            vault_id: c.id.clone(),
+            vault_name: name,
+        };
+        {
+            let mut logs = self.logs.lock().unwrap();
+            logs.push(entry.clone());
+            if logs.len() > 500 {
+                logs.remove(0);
+            }
+        }
+        let _ = app.emit("log-entry", entry);
+    }
 }
 
 impl Default for AppState {
@@ -47,117 +259,60 @@ impl Default for AppState {
     }
 }
 
-impl AppState {
-    pub fn new() -> Self {
-        Self {
-            session: Mutex::new(None),
-            logs: Mutex::new(Vec::new()),
-            prompt_manager: OnceLock::new(),
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MountMode;
 
-    pub fn set_prompt_manager(&self, pm: Arc<PromptManager>) {
-        let _ = self.prompt_manager.set(pm);
-    }
-
-    pub fn prompt_manager(&self) -> Option<Arc<PromptManager>> {
-        self.prompt_manager.get().cloned()
-    }
-
-    pub fn default_storage_path() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".manualbox")
-    }
-
-    pub fn is_mounted(&self) -> bool {
-        self.session.lock().unwrap().is_some()
-    }
-
-    pub fn mounted_path(&self) -> Option<String> {
-        self.session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.mount_path.clone())
-    }
-
-    pub fn logs_snapshot(&self) -> Vec<LogEntry> {
-        self.logs.lock().unwrap().clone()
-    }
-
-    pub fn push_log(&self, app: &AppHandle, level: &str, message: impl Into<String>) {
-        let entry = LogEntry {
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            level: level.to_string(),
-            message: message.into(),
+    #[test]
+    fn reservations_block_conflicts_and_release_on_failed_unlock() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let mut registry = VaultRegistry::load_at(root.join("vaults.json"), root).unwrap();
+        registry.remove(&registry.vaults[0].id.clone()).unwrap();
+        let mut add = |name: &str| {
+            registry
+                .add(VaultConfig {
+                    id: String::new(),
+                    name: name.into(),
+                    vault_path: root.join(format!("data-{name}")).to_string_lossy().into(),
+                    mount_path: root.join(format!("mnt-{name}")).to_string_lossy().into(),
+                    mount_mode: MountMode::Directory,
+                    existing: false,
+                    trap_mutations: true,
+                    default_ttl_secs: 30,
+                })
+                .unwrap()
         };
-        {
-            let mut logs = self.logs.lock().unwrap();
-            logs.push(entry.clone());
-            if logs.len() > MAX_LOG_ENTRIES {
-                let overflow = logs.len() - MAX_LOG_ENTRIES;
-                logs.drain(..overflow);
-            }
-        }
-        let _ = app.emit("log-entry", &entry);
-    }
+        let a = add("first");
+        let b = add("second");
+        let state = AppState::with_registry(Ok(registry));
 
-    pub fn emit_mount_state(&self, app: &AppHandle) {
-        let mount_path = self.mounted_path();
-        let mounted = mount_path.is_some();
-        let _ = app.emit(
-            "mount-state-changed",
-            MountStatePayload {
-                mounted,
-                mount_path: mount_path.clone(),
-            },
-        );
-        crate::refresh_tray_menu(app, mounted, mount_path.as_deref());
-    }
-
-    pub fn unmount_active(&self, app: &AppHandle) -> Result<(), String> {
-        if let Some(pm) = self.prompt_manager() {
-            pm.cancel_all();
-        }
-
-        let session = {
-            let mut guard = self.session.lock().unwrap();
-            guard.take()
-        };
-
-        let Some(session) = session else {
-            return Err("No filesystem is currently mounted.".into());
-        };
-
-        // Flush pending changes to disk first before tearing down the OS mount.
-        if let Err(err) = session.saver.flush_now() {
-            // Put session back if saving failed so no data is lost
-            *self.session.lock().unwrap() = Some(session);
-            return Err(format!("Failed to save encrypted vault before unmount: {err}"));
-        }
-
-        let mount_path = session.mount_path.clone();
-        let unmount_res = session.handle.unmount();
-        let shutdown_res = session.saver.shutdown();
-        session.access.clear_cache();
-
-        self.emit_mount_state(app);
-
-        if let Err(err) = unmount_res {
-            self.push_log(app, "error", format!("Unmount error: {err}"));
-            return Err(err);
-        }
-        if let Err(err) = shutdown_res {
-            self.push_log(app, "error", format!("Final vault save warning: {err}"));
-            return Err(err);
-        }
-
-        self.push_log(
-            app,
-            "success",
-            format!("Unmounted {mount_path} and encrypted vault saved safely."),
-        );
-        Ok(())
+        // Hold the first command inside its simulated unlock while another
+        // thread tries the same registry ID, an alias and a separate vault.
+        let result: Result<(), String> = state.with_session(&a, |first, _| {
+            state.reserve(first)?;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(state.is_mounted());
+                    assert_eq!(state.status(&a), (false, true));
+                    let conflict: Result<(), String> =
+                        state.with_session(&a, |_, _| panic!("conflicting operation admitted"));
+                    assert!(conflict.is_err());
+                    state
+                        .with_session(&b, |other, _| {
+                            let mut alias = other.clone();
+                            alias.vault_path = first.mount_path.clone();
+                            assert!(state.reserve(&alias).is_err());
+                            state.reserve(other)
+                        })
+                        .unwrap();
+                });
+            });
+            Err("failed unlock".into())
+        });
+        assert!(result.is_err());
+        assert!(!state.is_mounted());
+        state.with_session(&a, |c, _| state.reserve(c)).unwrap();
     }
 }

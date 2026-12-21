@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import eyeVisible from '../assets/icons/eye_visible.svg'
 import eyeHidden from '../assets/icons/eye_hidden.svg'
 
@@ -30,9 +30,13 @@ defineProps({
   }
 })
 
-defineEmits(['update:modelValue', 'enter'])
+defineEmits(['update:modelValue'])
 
 const visible = ref(false)
+const input = ref(null)
+onBeforeUnmount(() => {
+  if (input.value) input.value.value = ''
+})
 </script>
 
 <template>
@@ -40,6 +44,7 @@ const visible = ref(false)
     <label :for="inputId" class="field-label">{{ label }}</label>
     <div class="input-wrapper">
       <input
+        ref="input"
         :id="inputId"
         :type="visible ? 'text' : 'password'"
         :value="modelValue"
@@ -47,8 +52,10 @@ const visible = ref(false)
         :disabled="disabled"
         :class="['text-input', { mono: monospace }]"
         autocomplete="off"
+        spellcheck="false"
+        autocapitalize="off"
+        autocorrect="off"
         @input="$emit('update:modelValue', $event.target.value)"
-        @keydown.enter="$emit('enter')"
       />
       <button
         type="button"

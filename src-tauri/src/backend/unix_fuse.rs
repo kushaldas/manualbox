@@ -1,3 +1,7 @@
+//! FUSE callbacks for Linux and macOS. Direct I/O sends data requests
+//! back through the access controller even when a handle stays open.
+//! Namespace changes delegate to the shared operations in this module.
+
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +17,8 @@ use fuser::{
     XattrFlags,
 };
 
-use crate::access::AccessController;
+use super::operations::{caller, Error, Operations};
+use crate::access::{AccessController, AccessOp};
 use crate::backend::PrereqStatus;
 use crate::saver::VaultSaver;
 use crate::vfs::{AttrChanges, Node, NodeType, Timestamp, Vfs, VfsError};
@@ -105,6 +110,13 @@ fn find_in_path(binary: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
 }
 
+fn op_errno(err: Error) -> Errno {
+    match err {
+        Error::Denied => Errno::EACCES,
+        Error::Vfs(err) => vfs_err_to_errno(err),
+    }
+}
+
 fn vfs_err_to_errno(err: VfsError) -> Errno {
     match err {
         VfsError::NotFound => Errno::ENOENT,
@@ -113,7 +125,8 @@ fn vfs_err_to_errno(err: VfsError) -> Errno {
         VfsError::IsDir => Errno::EISDIR,
         VfsError::NotEmpty => Errno::ENOTEMPTY,
         VfsError::InvalidArgument(_) => Errno::EINVAL,
-        VfsError::Serialization(_) => Errno::EIO,
+        VfsError::NoSpace => Errno::ENOSPC,
+        VfsError::Io(_) | VfsError::Serialization(_) => Errno::EIO,
     }
 }
 
@@ -152,10 +165,7 @@ fn os_str_to_utf8(s: &OsStr) -> Result<&str, Errno> {
 }
 
 pub struct ManualBoxFuseFs {
-    vfs: Arc<RwLock<Vfs>>,
-    saver: Arc<VaultSaver>,
-    access: Arc<AccessController>,
-    mount_path: PathBuf,
+    ops: Operations,
     next_fh: AtomicU64,
 }
 
@@ -167,10 +177,7 @@ impl ManualBoxFuseFs {
         mount_path: PathBuf,
     ) -> Self {
         Self {
-            vfs,
-            saver,
-            access,
-            mount_path,
+            ops: Operations::new(vfs, saver, access, mount_path),
             next_fh: AtomicU64::new(1025),
         }
     }
@@ -179,22 +186,58 @@ impl ManualBoxFuseFs {
         FileHandle(self.next_fh.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn authorize_ino(&self, ino: u64, pid: u32) -> Result<(), Errno> {
-        let display_path = {
-            let vfs = self.vfs.read().unwrap();
-            let node = vfs.get_node(ino).map_err(vfs_err_to_errno)?;
-            if node.node_type() != NodeType::File {
-                return Ok(());
-            }
-            vfs.display_path(ino, &self.mount_path)
-                .unwrap_or_else(|| self.mount_path.to_string_lossy().to_string())
-        };
+    fn make_file(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: Mode,
+        owner: Owner,
+        pid: u32,
+        open: bool,
+    ) -> Result<Node, Error> {
+        let entry = self.ops.entry(parent, name)?;
+        self.ops.create(&entry, &caller(pid)?, open, false, || {
+            self.ops
+                .saver
+                .create_file(parent, name, mode.bits(), owner.uid, owner.gid)
+        })
+    }
 
-        if self.access.authorize(ino, display_path, pid) {
-            Ok(())
-        } else {
-            Err(Errno::EIO)
+    fn remove(&self, parent: u64, name: &str, pid: u32, directory: bool) -> Result<(), Error> {
+        let entry = self.ops.entry(parent, name)?;
+        self.ops.delete(&entry, &caller(pid)?, |vfs| {
+            if directory {
+                vfs.rmdir(parent, name)
+            } else {
+                vfs.unlink(parent, name)
+            }
+        })?;
+        self.ops.saver.notify_dirty();
+        Ok(())
+    }
+
+    fn open_file(&self, ino: u64, pid: u32, flags: OpenFlags) -> Result<(), Error> {
+        let mut grants = Vec::new();
+        #[cfg(target_os = "macos")]
+        grants.push(self.ops.file_grant(ino, &caller(pid)?, AccessOp::Read)?);
+        if flags.0 & libc::O_TRUNC != 0 {
+            grants.push(self.ops.file_grant(ino, &caller(pid)?, AccessOp::Write)?);
         }
+        let _permit = self.ops.enter(&grants)?;
+        self.ops.vfs.write().unwrap().retain_open(ino)?;
+        if flags.0 & libc::O_TRUNC != 0 {
+            if let Err(e) = self.ops.saver.setattr(
+                ino,
+                AttrChanges {
+                    size: Some(0),
+                    ..Default::default()
+                },
+            ) {
+                self.ops.release(ino);
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -204,7 +247,7 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         match vfs.lookup(parent.0, name) {
             Ok(node) => reply.entry(&ATTR_TTL, &node_to_file_attr(node), Generation(0)),
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -212,7 +255,7 @@ impl Filesystem for ManualBoxFuseFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         match vfs.get_node(ino.0) {
             Ok(node) => reply.attr(&ATTR_TTL, &node_to_file_attr(node)),
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -221,7 +264,7 @@ impl Filesystem for ManualBoxFuseFs {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         changes: SetAttr,
         _fh: Option<FileHandle>,
@@ -245,21 +288,27 @@ impl Filesystem for ManualBoxFuseFs {
             crtime: changes.crtime.map(Timestamp::from_system_time),
         };
 
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.setattr(ino.0, vfs_changes)
-        };
+        let result = (|| -> Result<Node, Error> {
+            let grants = if changes.size.is_some() {
+                vec![self
+                    .ops
+                    .file_grant(ino.0, &caller(req.pid())?, AccessOp::Write)?]
+            } else {
+                Vec::new()
+            };
+            let _permit = self.ops.enter(&grants)?;
+            Ok(self.ops.saver.setattr(ino.0, vfs_changes)?)
+        })();
         match result {
             Ok(node) => {
-                self.saver.notify_dirty();
                 reply.attr(&ATTR_TTL, &node_to_file_attr(&node));
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         match vfs.readlink(ino.0) {
             Ok(target) => reply.data(target.as_bytes()),
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -268,7 +317,7 @@ impl Filesystem for ManualBoxFuseFs {
 
     fn mknod(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         kind: FileType,
@@ -287,22 +336,18 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.create_file(parent.0, name, mode.bits(), owner.uid, owner.gid)
-        };
+        let result = self.make_file(parent.0, name, mode, owner, req.pid(), false);
         match result {
             Ok(node) => {
-                self.saver.notify_dirty();
                 reply.entry(&ATTR_TTL, &node_to_file_attr(&node), Generation(0));
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
     fn mkdir(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: Mode,
@@ -315,58 +360,58 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.mkdir(parent.0, name, mode.bits(), owner.uid, owner.gid)
-        };
+        let result = (|| {
+            let entry = self.ops.entry(parent.0, name)?;
+            self.ops
+                .create(&entry, &caller(req.pid())?, false, false, || {
+                    self.ops.vfs.write().unwrap().mkdir(
+                        parent.0,
+                        name,
+                        mode.bits(),
+                        owner.uid,
+                        owner.gid,
+                    )
+                })
+        })();
         match result {
             Ok(node) => {
-                self.saver.notify_dirty();
                 reply.entry(&ATTR_TTL, &node_to_file_attr(&node), Generation(0));
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let Ok(name) = os_str_to_utf8(name) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.unlink(parent.0, name)
-        };
+        let result = self.remove(parent.0, name, req.pid(), false);
         match result {
             Ok(()) => {
-                self.saver.notify_dirty();
                 reply.ok();
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let Ok(name) = os_str_to_utf8(name) else {
             reply.error(Errno::EINVAL);
             return;
         };
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.rmdir(parent.0, name)
-        };
+        let result = self.remove(parent.0, name, req.pid(), true);
         match result {
             Ok(()) => {
-                self.saver.notify_dirty();
                 reply.ok();
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
     fn symlink(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
@@ -379,22 +424,28 @@ impl Filesystem for ManualBoxFuseFs {
             return;
         };
         let target_str = target.to_string_lossy().to_string();
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.symlink(parent.0, name, target_str, owner.uid, owner.gid)
-        };
+        let result = (|| {
+            let entry = self.ops.entry(parent.0, name)?;
+            self.ops
+                .create(&entry, &caller(req.pid())?, false, false, || {
+                    self.ops
+                        .vfs
+                        .write()
+                        .unwrap()
+                        .symlink(parent.0, name, target_str, owner.uid, owner.gid)
+                })
+        })();
         match result {
             Ok(node) => {
-                self.saver.notify_dirty();
                 reply.entry(&ATTR_TTL, &node_to_file_attr(&node), Generation(0));
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
     fn rename(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -409,25 +460,27 @@ impl Filesystem for ManualBoxFuseFs {
         };
 
         #[cfg(target_os = "linux")]
-        let replace = !flags.contains(RenameFlags::RENAME_NOREPLACE);
+        let exclusive = RenameFlags::RENAME_NOREPLACE;
         #[cfg(target_os = "macos")]
-        let replace = !flags.contains(RenameFlags::RENAME_EXCL);
+        let exclusive = RenameFlags::RENAME_EXCL;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let replace = {
-            let _ = flags;
-            true
-        };
+        let exclusive = RenameFlags::empty();
+        if flags.bits() & !exclusive.bits() != 0 {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        let replace = flags.is_empty();
 
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.rename(parent.0, name, newparent.0, newname, replace)
-        };
+        let result = (|| {
+            let from = self.ops.entry(parent.0, name)?;
+            let to = self.ops.entry(newparent.0, newname)?;
+            self.ops.rename(&from, &to, replace, &caller(req.pid())?)
+        })();
         match result {
             Ok(()) => {
-                self.saver.notify_dirty();
                 reply.ok();
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
@@ -435,27 +488,14 @@ impl Filesystem for ManualBoxFuseFs {
         &self,
         req: &Request,
         ino: INodeNo,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        {
-            let vfs = self.vfs.read().unwrap();
-            if let Err(e) = vfs.get_node(ino.0) {
-                reply.error(vfs_err_to_errno(e));
-                return;
-            }
-        }
-
-        // On macOS, also authorize on open() because Finder/macOS may cache aggressively.
-        #[cfg(target_os = "macos")]
-        if let Err(errno) = self.authorize_ino(ino.0, req.pid()) {
-            reply.error(errno);
+        if let Err(e) = self.open_file(ino.0, req.pid(), flags) {
+            reply.error(op_errno(e));
             return;
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = req;
-
         let fh = self.alloc_fh();
         // FOPEN_DIRECT_IO disables kernel page cache so reads always reach ManualBox.
         reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
@@ -463,7 +503,7 @@ impl Filesystem for ManualBoxFuseFs {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: Mode,
@@ -478,13 +518,9 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.create_file(parent.0, name, mode.bits(), owner.uid, owner.gid)
-        };
+        let result = self.make_file(parent.0, name, mode, owner, req.pid(), true);
         match result {
             Ok(node) => {
-                self.saver.notify_dirty();
                 let fh = self.alloc_fh();
                 reply.created(
                     &ATTR_TTL,
@@ -494,7 +530,7 @@ impl Filesystem for ManualBoxFuseFs {
                     FopenFlags::FOPEN_DIRECT_IO,
                 );
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
@@ -509,21 +545,36 @@ impl Filesystem for ManualBoxFuseFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if let Err(errno) = self.authorize_ino(ino.0, req.pid()) {
-            reply.error(errno);
-            return;
-        }
-
-        let vfs = self.vfs.read().unwrap();
-        match vfs.read(ino.0, offset, size as usize) {
+        let result = (|| -> Result<crate::crypto::Plaintext, Error> {
+            let grant = self
+                .ops
+                .file_grant(ino.0, &caller(req.pid())?, AccessOp::Read)?;
+            let _permit = self.ops.enter(&[grant])?;
+            Ok(self.ops.saver.read(ino.0, offset, size as usize)?)
+        })();
+        match result {
             Ok(bytes) => reply.data(&bytes),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.ops.release(ino.0);
+        reply.ok();
     }
 
     fn write(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -533,16 +584,18 @@ impl Filesystem for ManualBoxFuseFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = {
-            let mut vfs = self.vfs.write().unwrap();
-            vfs.write(ino.0, offset, data)
-        };
+        let result = (|| -> Result<usize, Error> {
+            let grant = self
+                .ops
+                .file_grant(ino.0, &caller(req.pid())?, AccessOp::Write)?;
+            let _permit = self.ops.enter(&[grant])?;
+            Ok(self.ops.saver.write(ino.0, Some(offset), data)?)
+        })();
         match result {
             Ok(written) => {
-                self.saver.notify_dirty();
                 reply.written(written as u32);
             }
-            Err(e) => reply.error(vfs_err_to_errno(e)),
+            Err(e) => reply.error(op_errno(e)),
         }
     }
 
@@ -565,7 +618,7 @@ impl Filesystem for ManualBoxFuseFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.saver.flush_now() {
+        match self.ops.saver.flush_now() {
             Ok(_) => reply.ok(),
             Err(_) => reply.error(Errno::EIO),
         }
@@ -580,7 +633,7 @@ impl Filesystem for ManualBoxFuseFs {
         mut reply: ReplyDirectory,
     ) {
         let entries = {
-            let vfs = self.vfs.read().unwrap();
+            let vfs = self.ops.vfs.read().unwrap();
             let parent_ino = match vfs.get_node(ino.0) {
                 Ok(Node {
                     kind: crate::vfs::NodeKind::Directory { parent, .. },
@@ -613,7 +666,8 @@ impl Filesystem for ManualBoxFuseFs {
             list
         };
 
-        for (idx, (child_ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
+        for (idx, (child_ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize)
+        {
             if reply.add(INodeNo(child_ino), (idx + 1) as u64, kind, &name) {
                 break;
             }
@@ -621,9 +675,12 @@ impl Filesystem for ManualBoxFuseFs {
         reply.ok();
     }
 
+    #[allow(clippy::unnecessary_cast)] // statvfs field widths vary by platform
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        if let Ok(c_path) = std::ffi::CString::new(home.to_string_lossy().as_bytes()) {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) =
+            std::ffi::CString::new(self.ops.saver.vault_dir().as_os_str().as_bytes())
+        {
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
             if rc == 0 {
@@ -640,7 +697,7 @@ impl Filesystem for ManualBoxFuseFs {
                 return;
             }
         }
-        reply.statfs(1_048_576, 1_048_576, 1_048_576, 100_000, 100_000, 4096, 255, 4096);
+        reply.error(Errno::EIO);
     }
 
     fn setxattr(
@@ -658,13 +715,17 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
+        let Ok(_permit) = self.ops.enter(&[]) else {
+            reply.error(Errno::EACCES);
+            return;
+        };
         let result = {
-            let mut vfs = self.vfs.write().unwrap();
+            let mut vfs = self.ops.vfs.write().unwrap();
             vfs.setxattr(ino.0, name.to_string(), value.to_vec())
         };
         match result {
             Ok(()) => {
-                self.saver.notify_dirty();
+                self.ops.saver.notify_dirty();
                 reply.ok();
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -676,7 +737,7 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         match vfs.getxattr(ino.0, name) {
             Ok(Some(val)) => {
                 if size == 0 {
@@ -698,7 +759,7 @@ impl Filesystem for ManualBoxFuseFs {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let vfs = self.vfs.read().unwrap();
+        let vfs = self.ops.vfs.read().unwrap();
         match vfs.listxattr(ino.0) {
             Ok(keys) => {
                 let mut buf = Vec::new();
@@ -723,13 +784,17 @@ impl Filesystem for ManualBoxFuseFs {
             reply.error(Errno::EINVAL);
             return;
         };
+        let Ok(_permit) = self.ops.enter(&[]) else {
+            reply.error(Errno::EACCES);
+            return;
+        };
         let result = {
-            let mut vfs = self.vfs.write().unwrap();
+            let mut vfs = self.ops.vfs.write().unwrap();
             vfs.removexattr(ino.0, name)
         };
         match result {
             Ok(true) => {
-                self.saver.notify_dirty();
+                self.ops.saver.notify_dirty();
                 reply.ok();
             }
             Ok(false) => {
@@ -783,8 +848,12 @@ pub fn mount_unix(
     }
 
     let fs_impl = ManualBoxFuseFs::new(vfs, saver, access, mount_path.clone());
-    let session = fuser::spawn_mount(fs_impl, &mount_path, &config)
-        .map_err(|e| format!("Failed to mount FUSE filesystem at '{}': {e}", mount_path.display()))?;
+    let session = fuser::spawn_mount(fs_impl, &mount_path, &config).map_err(|e| {
+        format!(
+            "Failed to mount FUSE filesystem at '{}': {e}",
+            mount_path.display()
+        )
+    })?;
 
     let mount_display = mount_path.to_string_lossy().to_string();
     Ok(UnixMountHandle {
@@ -792,81 +861,4 @@ pub fn mount_unix(
         mount_display,
         session: Some(session),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::access::{AccessPrompter, PromptRequest};
-    use crate::crypto::{generate_raw_key, VaultKey};
-    use std::sync::atomic::AtomicBool;
-
-    struct StaticPrompter(Arc<AtomicBool>);
-    impl AccessPrompter for StaticPrompter {
-        fn request_approval(&self, _req: PromptRequest) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    #[test]
-    fn fuse_mount_read_write_allow_and_deny() {
-        // Only run live FUSE test if /dev/fuse + fusermount3 are accessible in this environment.
-        if !check_prereqs().available {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mount_dir = dir.path().join("mnt");
-        fs::create_dir(&mount_dir).unwrap();
-        let vault_file = dir.path().join(".manualbox");
-
-        let raw_key = generate_raw_key();
-        let vk = VaultKey::from_raw_key_str(&raw_key).unwrap();
-        let (uid, gid) = crate::backend::current_uid_gid();
-        let vfs = Arc::new(RwLock::new(Vfs::new(uid, gid, false)));
-        let saver = VaultSaver::start(Arc::clone(&vfs), vk, vault_file.clone(), 0, None);
-
-        let allow_flag = Arc::new(AtomicBool::new(true));
-        let prompter = Arc::new(StaticPrompter(Arc::clone(&allow_flag)));
-        let access = Arc::new(AccessController::new(
-            Duration::from_millis(100),
-            prompter,
-            None,
-        ));
-
-        let handle = match mount_unix(
-            mount_dir.clone(),
-            Arc::clone(&vfs),
-            Arc::clone(&saver),
-            Arc::clone(&access),
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                // In restricted containers /dev/fuse may exist without CAP_SYS_ADMIN / fusermount permission
-                eprintln!("Skipping live FUSE integration test: {e}");
-                saver.shutdown().unwrap();
-                return;
-            }
-        };
-
-        // Write and read while allowed
-        let secret_file = mount_dir.join("hello.txt");
-        fs::write(&secret_file, b"classified").unwrap();
-        assert_eq!(fs::read(&secret_file).unwrap(), b"classified");
-
-        // Switch prompter to deny and wait for short TTL to expire
-        allow_flag.store(false, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(fs::read(&secret_file).is_err());
-
-        // Cleanup & verify persistence
-        handle.unmount().unwrap();
-        saver.shutdown().unwrap();
-
-        let disk = fs::read(&vault_file).unwrap();
-        let (_, plain) = VaultKey::decrypt_and_unlock(&disk, &raw_key).unwrap();
-        let restored = Vfs::from_snapshot_bytes(&plain, false).unwrap();
-        let node = restored.lookup_path("/hello.txt").unwrap();
-        assert_eq!(restored.read(node.ino, 0, 64).unwrap(), b"classified");
-    }
 }

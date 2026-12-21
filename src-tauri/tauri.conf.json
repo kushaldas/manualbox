@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "ManualBox",
-        "width": 940,
-        "height": 620,
-        "minWidth": 760,
-        "minHeight": 500,
+        "width": 1040,
+        "height": 680,
+        "minWidth": 840,
+        "minHeight": 540,
         "resizable": true,
         "center": true
       }

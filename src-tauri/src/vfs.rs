@@ -1,4 +1,11 @@
-use std::collections::BTreeMap;
+//! Metadata-only inode tree for both mount drivers.
+//!
+//! Persist only reachable nodes. Unlink removes a name immediately, while
+//! open handles pin the inode until release. A separate authenticated list
+//! records those blob IDs so a restart can reclaim them without guessing
+//! whether unknown files belong to a different synchronized copy.
+use crate::crypto::Id;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +19,10 @@ const WINDOWS_TICK_OFFSET: u64 = 116_444_736_000_000_000;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VfsError {
+    #[error("Storage error: {0}")]
+    Io(String),
+    #[error("No space left on device")]
+    NoSpace,
     #[error("No such file or directory")]
     NotFound,
     #[error("File or directory already exists")]
@@ -94,7 +105,8 @@ pub enum NodeType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     File {
-        data: Vec<u8>,
+        blob_id: Id,
+        size: u64,
     },
     Directory {
         children: BTreeMap<String, u64>,
@@ -116,7 +128,7 @@ pub struct NodeAttr {
     pub ctime: Timestamp,
     pub crtime: Timestamp,
     pub nlink: u32,
-    pub xattrs: BTreeMap<String, Vec<u8>>,
+    pub xattrs: BTreeMap<String, crate::crypto::Plaintext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +149,7 @@ impl Node {
 
     pub fn size(&self) -> u64 {
         match &self.kind {
-            NodeKind::File { data } => data.len() as u64,
+            NodeKind::File { size, .. } => *size,
             NodeKind::Directory { .. } => 0,
             NodeKind::Symlink { target } => target.len() as u64,
         }
@@ -145,9 +157,10 @@ impl Node {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct VfsSnapshot {
-    next_ino: u64,
-    nodes: BTreeMap<u64, Node>,
+pub(crate) struct VfsSnapshot<N = Node> {
+    pub(crate) next_ino: u64,
+    pub(crate) unlinked: Vec<Id>,
+    pub(crate) nodes: BTreeMap<u64, N>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +188,10 @@ pub struct Vfs {
     next_ino: u64,
     nodes: BTreeMap<u64, Node>,
     revision: u64,
+    opened: BTreeMap<u64, usize>,
+    detached: BTreeMap<u64, Vec<String>>,
+    retired: Vec<(u64, Id)>,
+    orphans: Vec<Id>,
     case_insensitive: bool,
 }
 
@@ -206,32 +223,112 @@ impl Vfs {
             next_ino: ROOT_INO + 1,
             nodes,
             revision: 0,
+            opened: BTreeMap::new(),
+            detached: BTreeMap::new(),
+            retired: Vec::new(),
+            orphans: Vec::new(),
             case_insensitive,
         }
     }
 
     pub fn from_snapshot_bytes(bytes: &[u8], case_insensitive: bool) -> Result<Self, VfsError> {
-        let snap: VfsSnapshot = postcard::from_bytes(bytes)
-            .map_err(|e| VfsError::Serialization(e.to_string()))?;
-        if !snap.nodes.contains_key(&ROOT_INO) {
+        let (snap, rest): (VfsSnapshot, _) =
+            postcard::take_from_bytes(bytes).map_err(|e| VfsError::Serialization(e.to_string()))?;
+        if !rest.is_empty() || !snap.nodes.contains_key(&ROOT_INO) {
             return Err(VfsError::Serialization("Missing root inode".into()));
         }
+        Self::from_snapshot(snap, case_insensitive)
+    }
+
+    pub(crate) fn from_snapshot(
+        snap: VfsSnapshot,
+        case_insensitive: bool,
+    ) -> Result<Self, VfsError> {
+        let invalid = || VfsError::Serialization("Invalid inode tree".into());
+        if snap.next_ino == u64::MAX
+            || snap
+                .nodes
+                .last_key_value()
+                .is_none_or(|(&ino, _)| ino >= snap.next_ino)
+            || !matches!(
+                snap.nodes.get(&ROOT_INO).map(|n| &n.kind),
+                Some(NodeKind::Directory {
+                    parent: ROOT_INO,
+                    ..
+                })
+            )
+        {
+            return Err(invalid());
+        }
+        let mut todo = vec![(ROOT_INO, ROOT_INO)];
+        let mut visited = HashSet::new();
+        let mut ids = HashSet::new();
+        while let Some((ino, expected)) = todo.pop() {
+            let node = snap.nodes.get(&ino).ok_or_else(invalid)?;
+            if !visited.insert(ino) || node.ino != ino || ino == 0 {
+                return Err(invalid());
+            }
+            match &node.kind {
+                NodeKind::Directory { children, parent } => {
+                    if *parent != expected {
+                        return Err(invalid());
+                    }
+                    let mut names = HashSet::new();
+                    for (name, child) in children {
+                        Self::validate_name(name)?;
+                        if case_insensitive && !names.insert(name.to_lowercase()) {
+                            return Err(invalid());
+                        }
+                        todo.push((*child, ino));
+                    }
+                }
+                NodeKind::File { blob_id, .. } if !ids.insert(*blob_id) => return Err(invalid()),
+                _ => {}
+            }
+        }
+        if visited.len() != snap.nodes.len() || snap.unlinked.iter().any(|id| !ids.insert(*id)) {
+            return Err(invalid());
+        }
         Ok(Self {
-            next_ino: snap.next_ino.max(ROOT_INO + 1),
+            next_ino: snap.next_ino,
             nodes: snap.nodes,
+            orphans: snap.unlinked,
             revision: 0,
+            opened: BTreeMap::new(),
+            detached: BTreeMap::new(),
+            retired: Vec::new(),
             case_insensitive,
         })
     }
 
-    pub fn snapshot_bytes(&self) -> Result<(u64, Vec<u8>), VfsError> {
+    /// Serialize only the reachable tree and IDs needed to reclaim open
+    /// but unlinked files on restart. Runtime locks and handles stay local.
+    pub fn snapshot_bytes(&self) -> Result<(u64, crate::crypto::Plaintext), VfsError> {
         let snap = VfsSnapshot {
             next_ino: self.next_ino,
-            nodes: self.nodes.clone(),
+            unlinked: self
+                .detached
+                .keys()
+                .filter_map(|ino| self.file_blob_info(*ino).ok().map(|(id, _)| id))
+                .collect(),
+            nodes: self
+                .nodes
+                .iter()
+                .filter(|(ino, _)| !self.detached.contains_key(ino))
+                .map(|(&ino, n)| (ino, n))
+                .collect(),
         };
-        let bytes = postcard::to_stdvec(&snap)
-            .map_err(|e| VfsError::Serialization(e.to_string()))?;
+        // Borrow nodes and size the allocation up front. Growing a Vec
+        // could leave plaintext metadata in freed allocations.
+        let error = |e: postcard::Error| VfsError::Serialization(e.to_string());
+        let len = postcard::experimental::serialized_size(&snap).map_err(error)?;
+        let mut bytes = zeroize::Zeroizing::new(vec![0; len]);
+        postcard::to_slice(&snap, &mut bytes).map_err(error)?;
         Ok((self.revision, bytes))
+    }
+
+    pub fn orphans(&self) -> &[Id] {
+        &self.orphans
     }
 
     pub fn revision(&self) -> u64 {
@@ -255,7 +352,11 @@ impl Vfs {
         Ok(())
     }
 
-    fn find_child_key(&self, children: &BTreeMap<String, u64>, name: &str) -> Option<(String, u64)> {
+    fn find_child_key(
+        &self,
+        children: &BTreeMap<String, u64>,
+        name: &str,
+    ) -> Option<(String, u64)> {
         if let Some(&ino) = children.get(name) {
             return Some((name.to_string(), ino));
         }
@@ -330,6 +431,7 @@ impl Vfs {
         mode: u16,
         uid: u32,
         gid: u32,
+        blob_id: Id,
     ) -> Result<Node, VfsError> {
         Self::validate_name(name)?;
         {
@@ -346,7 +448,11 @@ impl Vfs {
 
         let now = Timestamp::now();
         let ino = self.next_ino;
-        self.next_ino += 1;
+        self.next_ino = self
+            .next_ino
+            .checked_add(1)
+            .filter(|n| *n != u64::MAX)
+            .ok_or(VfsError::NoSpace)?;
 
         let node = Node {
             ino,
@@ -362,7 +468,7 @@ impl Vfs {
                 nlink: 1,
                 xattrs: BTreeMap::new(),
             },
-            kind: NodeKind::File { data: Vec::new() },
+            kind: NodeKind::File { blob_id, size: 0 },
         };
 
         self.nodes.insert(ino, node.clone());
@@ -400,7 +506,11 @@ impl Vfs {
 
         let now = Timestamp::now();
         let ino = self.next_ino;
-        self.next_ino += 1;
+        self.next_ino = self
+            .next_ino
+            .checked_add(1)
+            .filter(|n| *n != u64::MAX)
+            .ok_or(VfsError::NoSpace)?;
 
         let node = Node {
             ino,
@@ -458,7 +568,11 @@ impl Vfs {
 
         let now = Timestamp::now();
         let ino = self.next_ino;
-        self.next_ino += 1;
+        self.next_ino = self
+            .next_ino
+            .checked_add(1)
+            .filter(|n| *n != u64::MAX)
+            .ok_or(VfsError::NoSpace)?;
 
         let node = Node {
             ino,
@@ -497,56 +611,64 @@ impl Vfs {
         }
     }
 
-    pub fn read(&self, ino: u64, offset: u64, size: usize) -> Result<Vec<u8>, VfsError> {
-        let node = self.get_node(ino)?;
-        match &node.kind {
-            NodeKind::File { data } => {
-                let start = (offset as usize).min(data.len());
-                let end = start.saturating_add(size).min(data.len());
-                Ok(data[start..end].to_vec())
-            }
+    pub fn file_blob_info(&self, ino: u64) -> Result<(Id, u64), VfsError> {
+        match self.get_node(ino)?.kind {
+            NodeKind::File { blob_id, size } => Ok((blob_id, size)),
             NodeKind::Directory { .. } => Err(VfsError::IsDir),
-            NodeKind::Symlink { .. } => Err(VfsError::InvalidArgument("Cannot read symlink".into())),
+            _ => Err(VfsError::InvalidArgument("Not a regular file".into())),
         }
     }
 
-    pub fn write(&mut self, ino: u64, offset: u64, input: &[u8]) -> Result<usize, VfsError> {
-        let now = Timestamp::now();
-        let node = self.nodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
-        match &mut node.kind {
-            NodeKind::File { data } => {
-                let start = offset as usize;
-                let end = start
-                    .checked_add(input.len())
-                    .ok_or_else(|| VfsError::InvalidArgument("Write offset overflow".into()))?;
-                if end > data.len() {
-                    data.resize(end, 0);
+    pub fn files(&self) -> impl Iterator<Item = (Id, u64)> + '_ {
+        self.nodes.values().filter_map(|n| match n.kind {
+            NodeKind::File { blob_id, size } => Some((blob_id, size)),
+            _ => None,
+        })
+    }
+
+    pub fn retain_open(&mut self, ino: u64) -> Result<(), VfsError> {
+        self.get_node(ino)?;
+        *self.opened.entry(ino).or_default() += 1;
+        Ok(())
+    }
+
+    pub fn release_open(&mut self, ino: u64) {
+        if let Some(count) = self.opened.get_mut(&ino) {
+            *count -= 1;
+            if *count == 0 {
+                self.opened.remove(&ino);
+                if self.detached.remove(&ino).is_some() {
+                    self.retire(ino);
+                    self.bump_revision();
                 }
-                data[start..end].copy_from_slice(input);
-                node.attr.mtime = now;
-                node.attr.ctime = now;
-                self.bump_revision();
-                Ok(input.len())
             }
-            NodeKind::Directory { .. } => Err(VfsError::IsDir),
-            NodeKind::Symlink { .. } => Err(VfsError::InvalidArgument("Cannot write symlink".into())),
         }
     }
 
-    pub fn truncate(&mut self, ino: u64, new_size: u64) -> Result<(), VfsError> {
-        let now = Timestamp::now();
-        let node = self.nodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
-        match &mut node.kind {
-            NodeKind::File { data } => {
-                data.resize(new_size as usize, 0);
-                node.attr.mtime = now;
-                node.attr.ctime = now;
-                self.bump_revision();
-                Ok(())
-            }
-            NodeKind::Directory { .. } => Err(VfsError::IsDir),
-            NodeKind::Symlink { .. } => Err(VfsError::InvalidArgument("Cannot truncate symlink".into())),
+    /// Call before removing the name so an open handle retains its display
+    /// path for later prompts. The caller advances the revision on success.
+    fn retire(&mut self, ino: u64) {
+        if self.opened.contains_key(&ino) {
+            self.detached
+                .insert(ino, self.resolve_components(ino).unwrap_or_default());
+        } else if let Some(Node {
+            kind: NodeKind::File { blob_id, .. },
+            ..
+        }) = self.nodes.remove(&ino)
+        {
+            self.retired.push((self.revision + 1, blob_id));
         }
+    }
+
+    pub fn retired_through(&self, rev: u64) -> Vec<Id> {
+        self.retired
+            .iter()
+            .filter_map(|&(r, id)| (r <= rev).then_some(id))
+            .collect()
+    }
+
+    pub fn acknowledge(&mut self, rev: u64) {
+        self.retired.retain(|(r, _)| *r > rev);
     }
 
     pub fn setattr(&mut self, ino: u64, changes: AttrChanges) -> Result<Node, VfsError> {
@@ -556,8 +678,8 @@ impl Vfs {
 
         if let Some(size) = changes.size {
             match &mut node.kind {
-                NodeKind::File { data } => {
-                    data.resize(size as usize, 0);
+                NodeKind::File { size: current, .. } => {
+                    *current = size;
                     node.attr.mtime = now;
                     mutated = true;
                 }
@@ -624,6 +746,7 @@ impl Vfs {
             return Err(VfsError::IsDir);
         }
 
+        self.retire(child_ino);
         let now = Timestamp::now();
         if let Some(parent_node) = self.nodes.get_mut(&parent) {
             if let NodeKind::Directory { children, .. } = &mut parent_node.kind {
@@ -632,7 +755,7 @@ impl Vfs {
                 parent_node.attr.ctime = now;
             }
         }
-        self.nodes.remove(&child_ino);
+
         self.bump_revision();
         Ok(())
     }
@@ -657,6 +780,7 @@ impl Vfs {
             _ => return Err(VfsError::NotDir),
         }
 
+        self.retire(child_ino);
         let now = Timestamp::now();
         if let Some(parent_node) = self.nodes.get_mut(&parent) {
             if let NodeKind::Directory { children, .. } = &mut parent_node.kind {
@@ -666,7 +790,7 @@ impl Vfs {
                 parent_node.attr.ctime = now;
             }
         }
-        self.nodes.remove(&child_ino);
+
         self.bump_revision();
         Ok(())
     }
@@ -784,9 +908,8 @@ impl Vfs {
         let mut replaced_dir = false;
         if let Some((target_key, target_ino)) = existing_target {
             if target_ino != src_ino {
-                if let Some(removed) = self.nodes.remove(&target_ino) {
-                    replaced_dir = removed.node_type() == NodeType::Directory;
-                }
+                replaced_dir = self.get_node(target_ino)?.node_type() == NodeType::Directory;
+                self.retire(target_ino);
                 if let Some(new_dir) = self.nodes.get_mut(&new_parent) {
                     if let NodeKind::Directory { children, .. } = &mut new_dir.kind {
                         children.remove(&target_key);
@@ -841,7 +964,9 @@ impl Vfs {
 
     pub fn setxattr(&mut self, ino: u64, name: String, value: Vec<u8>) -> Result<(), VfsError> {
         let node = self.nodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
-        node.attr.xattrs.insert(name, value);
+        node.attr
+            .xattrs
+            .insert(name, zeroize::Zeroizing::new(value));
         node.attr.ctime = Timestamp::now();
         self.bump_revision();
         Ok(())
@@ -869,10 +994,13 @@ impl Vfs {
 
     /// Reconstruct the relative path components from root to `ino`.
     pub fn resolve_components(&self, target_ino: u64) -> Option<Vec<String>> {
+        if let Some(parts) = self.detached.get(&target_ino) {
+            return Some(parts.clone());
+        }
         if target_ino == ROOT_INO {
             return Some(Vec::new());
         }
-        // Build parent lookup by scanning directories (small in-memory FS; safe for all node types).
+        // Only directories store parent IDs. Resolve other nodes from the names in the tree.
         let mut child_to_parent: BTreeMap<u64, (u64, &str)> = BTreeMap::new();
         for (&dir_ino, node) in &self.nodes {
             if let NodeKind::Directory { children, .. } = &node.kind {
@@ -915,15 +1043,26 @@ mod tests {
     fn file_directory_crud_and_snapshot() {
         let mut vfs = Vfs::new(1000, 1000, false);
         let dir = vfs.mkdir(ROOT_INO, "docs", 0o755, 1000, 1000).unwrap();
-        let file = vfs.create_file(dir.ino, "secret.txt", 0o600, 1000, 1000).unwrap();
+        let file = vfs
+            .create_file(dir.ino, "secret.txt", 0o600, 1000, 1000, [1; 16])
+            .unwrap();
 
-        vfs.write(file.ino, 0, b"hello").unwrap();
-        vfs.write(file.ino, 8, b"world").unwrap();
-        let data = vfs.read(file.ino, 0, 64).unwrap();
-        assert_eq!(data, b"hello\0\0\0world");
+        vfs.setattr(
+            file.ino,
+            AttrChanges {
+                size: Some(13),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
-        let disp = vfs.display_path(file.ino, Path::new("/home/u/secured")).unwrap();
-        assert_eq!(disp, "/home/u/secured/docs/secret.txt");
+        let disp = vfs
+            .display_path(file.ino, Path::new("/home/u/secured"))
+            .unwrap();
+        assert_eq!(
+            Path::new(&disp),
+            Path::new("/home/u/secured/docs/secret.txt")
+        );
 
         // Non-empty rmdir fails
         assert_eq!(vfs.rmdir(ROOT_INO, "docs"), Err(VfsError::NotEmpty));
@@ -933,15 +1072,19 @@ mod tests {
         assert!(rev > 0);
         let restored = Vfs::from_snapshot_bytes(&bytes, false).unwrap();
         let restored_node = restored.lookup_path("/docs/secret.txt").unwrap();
-        assert_eq!(restored.read(restored_node.ino, 0, 64).unwrap(), b"hello\0\0\0world");
+        assert_eq!(
+            restored.file_blob_info(restored_node.ino).unwrap(),
+            ([1; 16], 13)
+        );
 
         // Rename across directories
         let dir2 = vfs.mkdir(ROOT_INO, "archive", 0o755, 1000, 1000).unwrap();
-        vfs.rename(dir.ino, "secret.txt", dir2.ino, "moved.txt", true).unwrap();
+        vfs.rename(dir.ino, "secret.txt", dir2.ino, "moved.txt", true)
+            .unwrap();
         assert_eq!(vfs.lookup_path("/docs/secret.txt"), Err(VfsError::NotFound));
         assert_eq!(
-            vfs.display_path(file.ino, Path::new("/mnt")).unwrap(),
-            "/mnt/archive/moved.txt"
+            Path::new(&vfs.display_path(file.ino, Path::new("/mnt")).unwrap()),
+            Path::new("/mnt/archive/moved.txt")
         );
 
         // Now docs is empty and removable
@@ -954,10 +1097,12 @@ mod tests {
     fn case_insensitive_lookup_for_windows() {
         let mut vfs = Vfs::new(0, 0, true);
         let dir = vfs.mkdir(ROOT_INO, "Docs", 0o755, 0, 0).unwrap();
-        let file = vfs.create_file(dir.ino, "Notes.TXT", 0o644, 0, 0).unwrap();
+        let file = vfs
+            .create_file(dir.ino, "Notes.TXT", 0o644, 0, 0, [2; 16])
+            .unwrap();
         assert_eq!(vfs.lookup_path("\\docs\\notes.txt").unwrap().ino, file.ino);
         assert_eq!(
-            vfs.create_file(dir.ino, "notes.txt", 0o644, 0, 0),
+            vfs.create_file(dir.ino, "notes.txt", 0o644, 0, 0, [2; 16]),
             Err(VfsError::AlreadyExists)
         );
     }
