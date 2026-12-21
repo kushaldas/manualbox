@@ -193,6 +193,46 @@ fn live_dual_mount_mutation_policy_and_remount() {
     b.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn live_repeat_reads_require_same_parent_executable_and_file() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let Some(volume) = first_volume(temp.path()) else {
+        return;
+    };
+    let path = volume.root.join("hello.txt");
+    let other = volume.root.join("other.txt");
+    fs::write(&path, "hello").unwrap();
+    fs::write(&other, "other").unwrap();
+    let cat = |path: &Path| Command::new("cat").arg(path).output().unwrap();
+
+    assert_eq!(cat(&path).stdout, b"hello");
+    // Refuse new prompts without invalidating the existing 30-second grant.
+    *volume.approvals.0.lock().unwrap() = Some(AccessOp::Read);
+    assert_eq!(cat(&path).stdout, b"hello");
+    assert!(!cat(&other).status.success());
+    assert!(!Command::new("head")
+        .arg(&path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!Command::new("sh")
+        .args(["-c", r#"cat "$1"; exit $?"#, "sh"])
+        .arg(&path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(cat(&path).stdout, b"hello");
+
+    volume.deny(Some(AccessOp::Read));
+    assert!(!cat(&path).status.success());
+    volume.finish();
+}
+
 #[test]
 fn live_expiry_on_open_file() {
     let temp = tempfile::tempdir().unwrap();

@@ -37,7 +37,17 @@ The default lifetime is 30 seconds. Each vault can set a default from 1 to
 86400 seconds. The prompt also offers 10 minutes and one hour. Cache hits
 keep the original monotonic deadline. A denial applies to one target and
 operation for the shorter of the default and 30 seconds. It takes precedence
-over a broader grant. A policy change clears both caches.
+over a broader grant. A policy change clears all caches.
+
+On Linux a positive single-file Read also permits a new process to reuse
+the remaining time for that inode if its executable path, device and inode
+match and its verified parent process is the same. The parent identity
+includes its PID, start time, executable path, device and inode. The helper
+shows the parent PID for eligible reads. The controller checks the parent
+again after approval and before admitting a repeat read. PID 1 and unknown
+parents do not qualify. This rule identifies an interpreter by its binary,
+so scripts run by the same interpreter and parent can share a read grant.
+Denials, mutations and vault-wide grants remain process-specific.
 
 Mutation prompts are on by default. Turning them off leaves Read approval
 in place. Directory listing, attribute queries, symlink target inspection and
@@ -52,12 +62,13 @@ do not prompt. Changes to file size still require Write when trapping is on.
    to their process group leader via `Tgid`. Unverifiable identities fail
    closed.
 2. On a cache miss the controller releases its locks before asking the
-   shared FIFO dispatcher. The dispatcher sends the operation, vault,
-   process, paths and default duration to the isolated helper over stdin.
+   shared FIFO dispatcher. The dispatcher starts the native helper and
+   sends the operation, vault, process, paths, nonce and default duration
+   over stdin.
    The 120-second deadline includes time in the queue. A successful child
-   exit, matching ID and nonce, explicit Allow, recognized scope and one
+   exit, matching ID and nonce, explicit Allow, valid scope and one
    of the offered durations are all required. Closing the window or pressing
-   Escape denies access. Enter activates the focused control.
+   Escape in the dialog denies access.
 3. Before admitting the operation, the controller rechecks identity, expiry
    and policy. Directory changes run under a per-mount namespace mutex.
    The backend compares both names and observed inodes again under that
@@ -105,5 +116,6 @@ an unavailable first mount emits a skip message. The tests cover concurrent
 mounts, expiry on an open handle, denied and allowed replacement, changed
 targets, credential rotation and remount. Unix also tests open-unlink.
 Windows covers folder mounts, a drive letter, delete-on-close and cancelled
-deletion. The browser test in `tests/test_vault_ui.cjs` checks keyboard
-behavior and the decision sent by the prompt view.
+deletion. On each OS, check that the native prompt opens automatically
+with the main window hidden. Test long paths, Escape, closing the dialog,
+keyboard navigation and both scopes.

@@ -1,0 +1,18 @@
+#include <windows.h>
+
+101 DIALOGEX 0, 0, 330, 225
+STYLE DS_CENTER | DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "ManualBox - Allow file access?"
+FONT 9, "Segoe UI"
+BEGIN
+    DEFPUSHBUTTON   "Deny (Esc)", IDCANCEL, 184, 197, 65, 18
+    LTEXT           "", 110, 10, 10, 310, 16, SS_NOPREFIX
+    LTEXT           "Request details", -1, 10, 28, 310, 10
+    EDITTEXT        111, 10, 40, 310, 78, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Duration", -1, 10, 126, 91, 11
+    COMBOBOX        112, 10, 139, 91, 70, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Scope for this process", -1, 108, 126, 212, 11
+    COMBOBOX        113, 108, 139, 212, 70, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", 114, 10, 163, 310, 29, SS_NOPREFIX
+    PUSHBUTTON      "Allow", 115, 255, 197, 65, 18
+END

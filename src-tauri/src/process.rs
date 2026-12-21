@@ -14,6 +14,15 @@ pub struct ProcessInfo {
     executable_id: (u64, u64),
 }
 
+/// Identity shared by successive invocations of one executable by one parent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ReadOrigin {
+    pub parent: ProcessInfo,
+    executable: PathBuf,
+    #[cfg(unix)]
+    executable_id: (u64, u64),
+}
+
 impl ProcessInfo {
     pub fn name(&self) -> String {
         self.exe_path
@@ -25,19 +34,47 @@ impl ProcessInfo {
     pub fn is_current(&self) -> bool {
         lookup_process(self.pid).as_ref() == Some(self)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_origin(&self) -> Option<ReadOrigin> {
+        let (ppid, started) = parent_and_start(self.pid)?;
+        // Never group orphaned processes under init. If the parent cannot be
+        // verified, the caller can still obtain a process-only approval.
+        if ppid <= 1 || started != self.started {
+            return None;
+        }
+        let parent = lookup_process(ppid)?;
+        if parent.pid != ppid || parent_and_start(self.pid)? != (ppid, started) {
+            return None;
+        }
+        Some(ReadOrigin {
+            parent,
+            executable: self.exe_path.clone(),
+            executable_id: self.executable_id,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn read_origin(&self) -> Option<ReadOrigin> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_and_start(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The parenthesized comm field can itself contain spaces and parentheses.
+    let tail = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
+    // The tail starts at field 3. PPID is field 4 and start time is field 22.
+    let mut fields = std::str::from_utf8(tail).ok()?.split_ascii_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let started = fields.nth(17)?.parse().ok()?;
+    Some((parent, started))
 }
 
 #[cfg(target_os = "linux")]
 fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    // The parenthesized comm field can itself contain spaces and parentheses.
-    let tail = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
-    std::str::from_utf8(tail)
-        .ok()?
-        .split_ascii_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    Some(parent_and_start(pid)?.1)
 }
 
 #[cfg(target_os = "macos")]

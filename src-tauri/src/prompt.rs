@@ -73,21 +73,18 @@ impl PromptManager {
     pub fn new(app: AppHandle) -> Arc<Self> {
         Self::new_with_config(
             None,
-            Some(Arc::new(move |req| {
+            Some(Arc::new(move |_| {
                 let _ = app
                     .notification()
                     .builder()
                     .title("ManualBox")
-                    .body(format!(
-                        "{} requests {:?} access in {}",
-                        req.process_name, req.operation, req.vault_name
-                    ))
+                    .body("A file access request is waiting for your decision.")
                     .show();
             })),
         )
     }
 
-    pub fn new_with_config(
+    fn new_with_config(
         binary_override: Option<PathBuf>,
         notify_cb: Option<NotifyCallback>,
     ) -> Arc<Self> {
@@ -274,40 +271,12 @@ impl Dispatcher {
         if let Some(ref custom) = self.binary_override {
             return Ok(custom.clone());
         }
-        if let Ok(env_path) = std::env::var("MANUALBOX_PROMPT_BIN") {
-            let trimmed = env_path.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Ok(p);
-                }
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let sibling = dir.join(PROMPT_BIN_NAME);
-                if sibling.is_file() {
-                    return Ok(sibling);
-                }
-                // Check target-triple sidecar name if present alongside exe.
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let s = name.to_string_lossy();
-                        if s.starts_with("manualbox-prompt-") && entry.path().is_file() {
-                            return Ok(entry.path());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let candidate = dir.join(PROMPT_BIN_NAME);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
+        // A release may launch only its installed sibling. Never search
+        // PATH, use an environment override or match an arbitrary prefix.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let sibling = exe.with_file_name(PROMPT_BIN_NAME);
+        if sibling.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(sibling);
         }
         Err(format!(
             "Could not locate separate prompt binary '{PROMPT_BIN_NAME}' next to the ManualBox executable."
@@ -351,6 +320,7 @@ mod tests {
             process_name: "cat".into(),
             exe_path: "/usr/bin/cat".into(),
             pid: std::process::id(),
+            read_parent_pid: None,
             default_ttl_secs: 30,
             cancelled: Arc::default(),
         }

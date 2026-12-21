@@ -50,9 +50,14 @@ cargo build --manifest-path src-tauri/Cargo.toml -p manualbox-prompt
 pnpm tauri dev
 ```
 
-The GUI and prompt use the same frontend bundle and different Rust
-binaries. Rebuild the helper after changing its protocol. When using
-Corepack without a pnpm shim, prefix pnpm commands with `corepack`.
+The separate prompt binary builds its UI from stdin using
+[GTK](src-tauri/prompt-bin/src/linux.rs), [Win32](src-tauri/prompt-bin/src/windows.rs)
+or [AppKit](src-tauri/prompt-bin/src/macos.rs). Keep the exact helper
+executable beside the main executable. Rebuild both after changing the
+protocol. The **Build macOS test apps** workflow in GitHub Actions creates
+Intel and Apple Silicon app bundles for testing. Run it manually from the
+Actions tab. When using Corepack without a pnpm shim, prefix pnpm commands
+with `corepack`.
 
 ## Following a request through the code
 
@@ -77,7 +82,8 @@ Corepack without a pnpm shim, prefix pnpm commands with `corepack`.
    capture, authorization and revalidation. [access.rs](src-tauri/src/access.rs)
    checks process identity, policy, scope and deadline.
    [prompt.rs](src-tauri/src/prompt.rs) serializes misses across mounts
-   and talks to the [helper](src-tauri/prompt-bin/src/main.rs). A human
+   and launches the [native helper](src-tauri/prompt-bin/src/main.rs)
+   automatically for each pending request. A human
    decision must never hold a namespace, tree or saver lock.
 4. **Read and write.** [saver.rs](src-tauri/src/saver.rs) takes the shared
    batch guard and a per-inode lock before looking up an ID and length

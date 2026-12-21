@@ -144,7 +144,6 @@ nav {
 .vault[aria-current] {
   background: #25465e;
   border-color: #42637a;
-  box-shadow: inset 3px 0 #77ddc2;
 }
 .vault svg {
   margin-top: 2px;
