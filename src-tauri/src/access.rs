@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
-use crate::process::ProcessInfo;
+use crate::process::{ProcessInfo, ReadOrigin};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -69,6 +69,8 @@ pub struct PromptRequest {
     pub process_name: String,
     pub exe_path: String,
     pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_parent_pid: Option<u32>,
     pub default_ttl_secs: u64,
     #[serde(skip)]
     pub generation: u64,
@@ -136,6 +138,7 @@ impl Target {
 struct Cache {
     targets: HashMap<(ProcessInfo, AccessOp, Target), (Instant, bool)>,
     vault: HashMap<(ProcessInfo, Group), Instant>,
+    repeat_reads: HashMap<(ReadOrigin, u64), Instant>,
 }
 
 pub(crate) struct Policy {
@@ -147,6 +150,7 @@ pub(crate) struct Policy {
 
 pub(crate) struct Grant {
     process: ProcessInfo,
+    origin: Option<ReadOrigin>,
     expires: Instant,
     cancelled: Arc<AtomicBool>,
 }
@@ -230,6 +234,9 @@ impl AccessController {
             || grants.iter().any(|g| {
                 g.cancelled.load(Ordering::Acquire)
                     || !g.process.is_current()
+                    || g.origin
+                        .as_ref()
+                        .is_some_and(|origin| g.process.read_origin().as_ref() != Some(origin))
                     || Instant::now() >= g.expires
             })
         {
@@ -258,6 +265,7 @@ impl AccessController {
         }
         let grant = |expires| Grant {
             process: process.clone(),
+            origin: None,
             expires,
             cancelled: policy.cancelled.clone(),
         };
@@ -273,7 +281,7 @@ impl AccessController {
         let key = (process.clone(), op, target.cache_key());
         let scope_key = (process.clone(), op.group());
         {
-            let mut cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap();
             if let Some(&(expires, allowed)) = cache.targets.get(&key) {
                 if expires > now {
                     return allowed.then(|| grant(expires));
@@ -284,9 +292,31 @@ impl AccessController {
                     return Some(grant(expires));
                 }
             }
+        }
+        // Avoid parent lookups on ordinary process hits. Only a positive
+        // single-file read may be reused by a different process instance.
+        let repeat_key = match (op, &key.2) {
+            (AccessOp::Read, Target::File(ino)) => {
+                process.read_origin().map(|origin| (origin, *ino))
+            }
+            _ => None,
+        };
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(repeat) = &repeat_key {
+                if let Some(&expires) = cache.repeat_reads.get(repeat) {
+                    if expires > Instant::now() {
+                        return Some(Grant {
+                            origin: Some(repeat.0.clone()),
+                            ..grant(expires)
+                        });
+                    }
+                }
+            }
             // Prune on misses only so large sequential copies stay cheap.
             cache.targets.retain(|_, (expires, _)| *expires > now);
             cache.vault.retain(|_, expires| *expires > now);
+            cache.repeat_reads.retain(|_, expires| *expires > now);
         }
         let display_path = display_path()?;
         let req = PromptRequest {
@@ -300,6 +330,7 @@ impl AccessController {
             target_path,
             process_name: process.name(),
             pid: process.pid,
+            read_parent_pid: repeat_key.as_ref().map(|(origin, _)| origin.parent.pid),
             exe_path: process.exe_path.to_string_lossy().into_owned(),
             default_ttl_secs: policy.ttl.as_secs(),
         };
@@ -327,12 +358,20 @@ impl AccessController {
             policy.ttl.min(DEFAULT_CACHE_TTL)
         };
         let expires = Instant::now() + duration;
+        let repeat_key = repeat_key.filter(|(origin, _)| {
+            allowed
+                && decision.scope == ApprovalScope::SingleTarget
+                && process.read_origin().as_ref() == Some(origin)
+        });
         {
             let mut cache = self.cache.lock().unwrap();
             if allowed && decision.scope == ApprovalScope::VaultProcess {
                 cache.vault.insert(scope_key, expires);
             } else {
                 cache.targets.insert(key, (expires, allowed));
+                if let Some(repeat) = repeat_key {
+                    cache.repeat_reads.insert(repeat, expires);
+                }
             }
         }
         drop(policy);
@@ -348,6 +387,7 @@ impl AccessController {
         }
         allowed.then(|| Grant {
             process: process.clone(),
+            origin: None,
             expires,
             cancelled,
         })
@@ -441,5 +481,44 @@ mod tests {
             .values_mut()
             .for_each(|entry| entry.0 = Instant::now());
         assert!(ask().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sibling_grants_share_only_single_file_reads_and_never_renew() {
+        use std::process::{Command, Stdio};
+
+        // Keep both instances alive so enter() can verify the actual caller.
+        let spawn = || Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let mut first = spawn();
+        let mut second = spawn();
+        let a = lookup_process(first.id()).unwrap();
+        let b = lookup_process(second.id()).unwrap();
+        let c = controller(vec![
+            allow(30, SingleTarget),
+            PromptDecision::DENY,
+            allow(30, SingleTarget),
+            PromptDecision::DENY,
+            allow(600, VaultProcess),
+            PromptDecision::DENY,
+        ]);
+        let ask = |p, op, ino| c.authorize(p, op, Target::File(ino), || Some("item".into()));
+        let original = ask(&a, Read, 1).unwrap();
+        let repeat = ask(&b, Read, 1).unwrap();
+        assert_eq!(repeat.expires, original.expires);
+        assert!(c.enter(&[repeat]).is_some());
+        c.cache
+            .lock()
+            .unwrap()
+            .repeat_reads
+            .values_mut()
+            .for_each(|deadline| *deadline = Instant::now());
+        assert!(ask(&b, Read, 1).is_none());
+        assert!(ask(&a, Write, 1).is_some());
+        assert!(ask(&b, Write, 1).is_none());
+        assert!(ask(&a, Read, 2).is_some());
+        assert!(ask(&b, Read, 2).is_none());
+        first.wait().unwrap();
+        second.wait().unwrap();
     }
 }

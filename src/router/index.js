@@ -1,7 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 
 import MainView from '../views/MainView.vue'
-import AccessPromptView from '../views/AccessPromptView.vue'
 
 const routes = [
   {
@@ -9,12 +8,6 @@ const routes = [
     name: 'main',
     component: MainView,
     meta: { title: 'ManualBox' }
-  },
-  {
-    path: '/prompt',
-    name: 'prompt',
-    component: AccessPromptView,
-    meta: { title: 'Allow file access?' }
   }
 ]
 

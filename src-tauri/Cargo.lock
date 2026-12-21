@@ -2310,10 +2310,14 @@ dependencies = [
 name = "manualbox-prompt"
 version = "0.3.0"
 dependencies = [
+ "embed-resource",
+ "gtk",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
- "tauri",
- "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

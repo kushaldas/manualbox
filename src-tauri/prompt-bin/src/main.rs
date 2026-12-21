@@ -1,45 +1,41 @@
-//! Isolated, single-use approval window. The parent provides a bounded
-//! request over stdin. Only the Rust helper sees the reply nonce. A valid
-//! response is written once to stdout before the process exits.
-
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+//! One isolated native dialog per request. The UI never receives the nonce.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use std::io::{self, Read, Write};
 
-/// Maximum stdin payload size (64 KiB) to prevent abuse.
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod native;
+
 const MAX_STDIN_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptInput {
     id: u64,
-    #[serde(skip_serializing)]
     nonce: String,
-    vault_id: String,
     vault_name: String,
     operation: String,
     target_path: Option<String>,
     default_ttl_secs: u64,
     display_path: String,
     process_name: String,
-    exe_path: Option<String>,
+    exe_path: String,
     pid: u32,
     queue_len: usize,
+    read_parent_pid: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Scope {
     SingleTarget,
     VaultProcess,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptOutput<'a> {
     id: u64,
@@ -49,101 +45,177 @@ struct PromptOutput<'a> {
     scope: Option<Scope>,
 }
 
-struct PromptState {
-    input: PromptInput,
-    decided: AtomicBool,
+#[derive(Clone)]
+struct Dialog {
+    heading: String,
+    details: String,
+    durations: [String; 3],
+    scopes: [&'static str; 2],
+    hint: String,
 }
 
-impl PromptState {
-    fn emit_decision_once(&self, allow: bool, ttl_secs: Option<u64>, scope: Option<Scope>) {
-        if self.decided.swap(true, Ordering::SeqCst) {
-            return;
+// Prevent a filename or program name from injecting another line of UI or
+// overriding text direction. Keep normal Unicode and Windows paths legible.
+fn display(s: &str) -> String {
+    let mut result = String::new();
+    for c in s.chars() {
+        if c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            result.extend(c.escape_unicode());
+        } else {
+            result.push(c);
         }
-        let out = PromptOutput {
-            id: self.input.id,
-            nonce: &self.input.nonce,
-            allow,
-            ttl_secs,
-            scope,
+    }
+    result
+}
+
+impl PromptInput {
+    fn dialog(&self) -> Option<Dialog> {
+        if !(1..=86400).contains(&self.default_ttl_secs)
+            || self.exe_path.is_empty()
+            || self.pid == 0
+            || self.queue_len == 0
+            || self.display_path.is_empty()
+            || (self.operation == "rename") != self.target_path.is_some()
+        {
+            return None;
+        }
+        let mutations = "Create, write and rename across this vault";
+        let (op, broad, hint) = match self.operation.as_str() {
+            "read" => ("Read", "Read all files in this vault", match self.read_parent_pid {
+                Some(pid) => format!("For this item only, repeat reads by the same program under parent PID {pid} are included."),
+                None => "Only this process may read the selected files.".into(),
+            }),
+            "create" => ("Create", mutations, "Includes writing to the new file until expiry. Deletion requires separate approval.".into()),
+            "write" => ("Write", mutations, "Includes truncation. Deletion requires separate approval.".into()),
+            "rename" => ("Rename", mutations, "Replacing a file requires separate approval to delete it.".into()),
+            "delete" => ("Delete", "Delete any file or folder in this vault", "Deletion applies to the selected scope.".into()),
+            _ => return None,
         };
-        if let Ok(line) = serde_json::to_string(&out) {
-            let mut stdout = io::stdout().lock();
-            let _ = writeln!(stdout, "{line}");
-            let _ = stdout.flush();
+        let queue = if self.queue_len > 1 {
+            format!(" (1 of {})", self.queue_len)
+        } else {
+            String::new()
+        };
+        let mut details = format!(
+            "Vault: {}\nProgram: {} (PID {})\nExecutable: {}\nPath: {}",
+            display(&self.vault_name),
+            display(&self.process_name),
+            self.pid,
+            display(&self.exe_path),
+            display(&self.display_path)
+        );
+        if let Some(to) = &self.target_path {
+            if to.is_empty() {
+                return None;
+            }
+            details.push_str(&format!("\nTo: {}", display(to)));
+        }
+        Some(Dialog {
+            heading: format!("{op}{queue}"),
+            details,
+            durations: [
+                format!("Default ({}s)", self.default_ttl_secs),
+                "10 minutes".into(),
+                "1 hour".into(),
+            ],
+            scopes: ["This item only", broad],
+            hint,
+        })
+    }
+
+    fn response(&self, choice: Option<(usize, usize)>) -> PromptOutput<'_> {
+        let selection = choice.and_then(|(duration, scope)| {
+            Some((
+                *[self.default_ttl_secs, 600, 3600].get(duration)?,
+                *[Scope::SingleTarget, Scope::VaultProcess].get(scope)?,
+            ))
+        });
+        PromptOutput {
+            id: self.id,
+            nonce: &self.nonce,
+            allow: selection.is_some(),
+            ttl_secs: selection.map(|s| s.0),
+            scope: selection.map(|s| s.1),
         }
     }
 }
 
-#[tauri::command]
-fn get_pending_prompt(state: State<'_, PromptState>) -> PromptInput {
-    state.input.clone()
-}
-
-#[tauri::command]
-fn respond_access_prompt(
-    app: AppHandle,
-    state: State<'_, PromptState>,
-    id: u64,
-    allow: bool,
-    ttl_secs: Option<u64>,
-    scope: Option<Scope>,
-) -> Result<bool, String> {
-    if id != state.input.id {
-        return Err("Prompt ID mismatch.".into());
-    }
-    let allowed = allow
-        && scope.is_some()
-        && ttl_secs.is_some_and(|secs| {
-            (1..=86400).contains(&secs) && [state.input.default_ttl_secs, 600, 3600].contains(&secs)
-        });
-    state.emit_decision_once(allowed, ttl_secs, scope);
-    app.exit(0);
-    Ok(true)
-}
-
-fn read_prompt_from_stdin() -> Result<PromptInput, String> {
-    let mut raw = String::new();
+fn main() -> io::Result<()> {
+    let mut raw = Vec::new();
     io::stdin()
         .take(MAX_STDIN_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("Failed to read prompt input from stdin: {e}"))?;
+        .read_to_end(&mut raw)?;
     if raw.len() > MAX_STDIN_BYTES as usize {
-        return Err("Prompt input too large.".into());
+        return Err(io::Error::other("Prompt input too large"));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Empty prompt input on stdin.".into());
-    }
-    serde_json::from_str::<PromptInput>(trimmed)
-        .map_err(|e| format!("Invalid prompt JSON on stdin: {e}"))
+    let input: PromptInput = serde_json::from_slice(&raw)?;
+    let choice = input.dialog().as_ref().and_then(native::ask);
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &input.response(choice))?;
+    writeln!(stdout)?;
+    stdout.flush()
 }
 
-fn main() {
-    let input = match read_prompt_from_stdin() {
-        Ok(inp) => inp,
-        Err(err) => {
-            eprintln!("manualbox-prompt: {err}");
-            std::process::exit(1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> PromptInput {
+        PromptInput {
+            id: 8,
+            nonce: "private-response-value".into(),
+            vault_name: "Work".into(),
+            operation: "read".into(),
+            target_path: None,
+            default_ttl_secs: 30,
+            display_path: "/report\nProgram: different\u{202e}".into(),
+            process_name: "reader".into(),
+            exe_path: "/bin/reader".into(),
+            pid: 123,
+            queue_len: 2,
+            read_parent_pid: None,
         }
-    };
+    }
 
-    let state = PromptState {
-        input,
-        decided: AtomicBool::new(false),
-    };
+    #[test]
+    fn untrusted_text_cannot_add_lines_or_change_the_heading() {
+        let r = request();
+        let dialog = r.dialog().unwrap();
+        assert_eq!(dialog.heading, "Read (1 of 2)");
+        assert_eq!(dialog.details.lines().count(), 4);
+        assert!(!dialog.details.contains('\u{202e}'));
+        assert!(!dialog.details.contains(&r.nonce));
+        assert!(!dialog.heading.contains(&r.nonce));
+    }
 
-    tauri::Builder::default()
-        .manage(state)
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
-                let st = window.app_handle().state::<PromptState>();
-                st.emit_decision_once(false, None, None);
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            get_pending_prompt,
-            respond_access_prompt,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running manualbox-prompt");
+    #[test]
+    fn invalid_inputs_are_denied_before_opening_a_window() {
+        let mut r = request();
+        r.operation = "rename".into();
+        assert!(r.dialog().is_none());
+        r.target_path = Some("/new".into());
+        assert!(r.dialog().unwrap().details.contains("To: /new"));
+        r.default_ttl_secs = 0;
+        assert!(r.dialog().is_none());
+    }
+
+    #[test]
+    fn only_explicit_valid_choices_allow() {
+        let r = request();
+        for choice in [None, Some((3, 0)), Some((1, 2))] {
+            let denied = r.response(choice);
+            assert!(!denied.allow && denied.scope.is_none() && denied.ttl_secs.is_none());
+        }
+        let default = r.response(Some((0, 0)));
+        assert!(default.allow);
+        assert_eq!(default.scope, Some(Scope::SingleTarget));
+        assert_eq!(default.ttl_secs, Some(30));
+        for (index, secs) in [(1, 600), (2, 3600)] {
+            let response = r.response(Some((index, 1)));
+            assert_eq!(response.scope, Some(Scope::VaultProcess));
+            assert_eq!(response.ttl_secs, Some(secs));
+        }
+    }
 }

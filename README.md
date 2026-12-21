@@ -1,8 +1,8 @@
 # ManualBox
 
 ManualBox mounts encrypted vaults as folders or Windows drives. When a
-program requests file contents or changes a file, an approval window
-shows the vault, operation, path and requesting process. Each vault has
+program needs permission to access a file, a native dialog opens automatically
+and shows the vault, operation, path and requesting process. Each vault has
 its own mount point, credentials and approval settings.
 
 ## Getting started
@@ -40,9 +40,9 @@ keyboard permissions it needs. ManualBox has no separate agent API.
   Shift+Tab to move between controls and Space to toggle options.
 - In **Add Vault**, enter paths directly and wait for the directory check.
   If the desktop tool cannot set text directly, focus the field and type.
-- The **Allow file access?** window runs in a separate process. Check the
+- The native permission dialog runs in a separate process. Check the
   operation, vault, process, paths, duration and scope before choosing
-  **Allow**. Escape denies the request. Enter acts on the focused control.
+  **Allow**. Escape denies the request when the dialog has focus.
 
 An agent with desktop control can reveal credentials, read generated keys
 and respond to approval prompts. Keep those actions under your control
@@ -52,11 +52,23 @@ visibility button.
 
 ## Approvals
 
+Choose **Allow** or **Deny** directly in the permission dialog. A request
+expires after two minutes, including time spent waiting in the queue.
+ManualBox never asks for a passphrase or a key in a file access dialog.
+
 The default grant covers one item for 30 seconds. Set a different default
 in **Settings**, or choose 10 minutes or one hour in the prompt. Expiry is
 checked on each filesystem request, including requests through an open
 handle. Choose a longer duration for large transfers. A denial can cause
 the requesting application to leave a partial copy.
+
+On Linux, a single-file read approval also covers repeat runs of the
+same executable from the same parent process. For example, run
+`cat ~/secured/hello.txt` twice in one shell and approve the first read.
+The second read uses the remaining time. A different shell or file needs
+its own approval. This also applies to interpreters, so different scripts
+started by the same parent with the same interpreter can share a read
+approval. The prompt shows the parent PID when this applies.
 
 A vault-wide grant covers the requesting process in the selected vault
 for one group of operations.

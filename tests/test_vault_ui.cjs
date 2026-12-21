@@ -76,21 +76,6 @@ function mockIpc(bootstrapLogs) {
 			const vault = info.vaults.find((v) => v.id === args.vaultId)
 			calls.push({ command, args })
 			switch (command) {
-				case 'get_pending_prompt':
-					return {
-						id: 1,
-						vaultName: 'Work',
-						operation: 'rename',
-						processName: 'cat',
-						pid: 42,
-						exePath: '/bin/cat',
-						displayPath: '/old/' + 'folder/'.repeat(24) + 'report',
-						targetPath: '/new/report',
-						queueLen: 1,
-						defaultTtlSecs: 30
-					}
-				case 'respond_access_prompt':
-					return
 				case 'plugin:event|listen':
 					handlers[args.event] = args.handler
 					return
@@ -350,41 +335,6 @@ test('credential recovery survives hidden forms and retries without secrets', as
 			.filter((c) => c.command === 'retry_credential_change').map((c) => c.args)),
 		[{ vaultId: 'personal' }, { vaultId: 'personal' }]
 	)
-})
-
-test('prompt keyboard controls cannot approve when selecting duration, scope or Deny', async (t) => {
-	const { page, button } = await openPage(t, 560, 390, '#/prompt')
-	const decisions = () =>
-		page.evaluate(() =>
-			window.fixture.calls.filter((c) => c.command === 'respond_access_prompt').map((c) => c.args)
-		)
-	await page.getByText('To /new/report').waitFor()
-	await assertFocused(page.getByRole('heading', { name: 'Rename request for vault Work' }))
-	await page.keyboard.press('Enter')
-	await page.keyboard.press('Tab')
-	await assertFocused(page.getByRole('region', { name: 'Request details' }))
-	assert.deepEqual(await decisions(), [])
-	for (const label of ['Duration', 'Scope']) {
-		const select = page.getByRole('combobox', { name: label, exact: true })
-		await select.press('Enter')
-		await select.press('Enter')
-		assert.deepEqual(await decisions(), [])
-	}
-	await button('Deny (Esc)').press('Enter')
-	assert.deepEqual(await decisions(), [{ id: 1, allow: false, ttlSecs: null, scope: null }])
-
-	await page.reload()
-	await button('Allow').press('Escape')
-	assert.deepEqual(await decisions(), [{ id: 1, allow: false, ttlSecs: null, scope: null }])
-
-	await page.reload()
-	await page.getByRole('combobox', { name: 'Duration' }).selectOption({ label: '10 minutes' })
-	await page.getByRole('combobox', { name: 'Scope' }).selectOption('vaultProcess')
-	assert.match(await description(button('Allow')), /throughout this vault/)
-	const bounds = await button('Allow').boundingBox()
-	assert(bounds.y + bounds.height <= 390)
-	await button('Allow').press('Enter')
-	assert.deepEqual(await decisions(), [{ id: 1, allow: true, ttlSecs: 600, scope: 'vaultProcess' }])
 })
 
 test('stale path inspections, scoped takeover, dual mount and activity filtering', async (t) => {

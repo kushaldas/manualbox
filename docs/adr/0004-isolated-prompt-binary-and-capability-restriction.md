@@ -33,15 +33,14 @@ demand by the main `manualbox` backend:
 
 1. **Capability separation**:
    - `src-tauri/capabilities/default.json` is restricted exclusively to
-     `"windows": ["main"]`, and all prompt IPC commands are removed from the
-     main `manualbox` binary.
-   - `src-tauri/prompt-bin/` is a separate Cargo workspace member
-     (`manualbox-prompt`) whose `Cargo.toml` links **only** `tauri`, `serde`,
-     and `serde_json`—zero cryptographic crates, zero FUSE/WinFsp backends,
-     and zero `dialog`, `opener`, `notification`, or `fs` plugins.
-   - `src-tauri/prompt-bin/capabilities/prompt.json` grants only
-     `"core:default"` to `"windows": ["prompt"]`, and its `invoke_handler`
-     exposes only `get_pending_prompt` and `respond_access_prompt`.
+     `"windows": ["main"]`, and only the helper can return a positive access
+     decision to the dispatcher.
+   - The separate `manualbox-prompt` workspace member uses Serde and native
+     controls from GTK on Linux, Win32 on Windows and AppKit on macOS. It
+     has no Tauri commands, browser runtime, vault logic or mount backend.
+   - The dispatcher opens the dialog automatically when the request reaches
+     the front of the queue. The main window has no approval commands.
+     Notifications omit the request details.
 
 2. **Fail-closed `stdin`/`stdout` JSON protocol with per-request nonce**:
    - `PromptManager` (`src-tauri/src/prompt.rs`) runs a single FIFO dispatcher
@@ -52,13 +51,11 @@ demand by the main `manualbox` backend:
      line to the child's **`stdin`**—never via command-line arguments, so
      sensitive file paths never appear in `/proc/<pid>/cmdline` or process
      listings.
-   - `manualbox-prompt` reads at most 64 KiB from `stdin`, renders
-     `AccessPromptView.vue`, writes a single JSON line
-     `{"id": ..., "nonce": ..., "allow": true|false}` to `stdout` (using an
-     `AtomicBool` guard so at most one decision is emitted), flushes, and
-     exits. Closing the window emits `allow: false`.
-   - The parent verifies `exit_status.success()` AND exact `id` + `nonce`
-     equality before returning `true`. Any missing binary, crash, non-zero
+   - `manualbox-prompt` reads at most 64 KiB from `stdin`, renders the native
+     dialog and writes a single JSON line with the ID, nonce, decision,
+     duration and scope to `stdout`. It then flushes and exits. Closing the window emits `allow: false`.
+   - The parent requires a successful exit, matching ID and nonce,
+     and a valid decision. Any missing binary, crash, non-zero
      exit, invalid JSON, stray output, or nonce mismatch **fails closed to
      Deny (`false`)**.
    - `PromptManager::cancel_all()` (called on unmount/shutdown) immediately
@@ -66,9 +63,10 @@ demand by the main `manualbox` backend:
      filesystem threads never deadlock.
 
 3. **Binary discovery and cross-platform packaging**:
-   - `manualbox` locates `manualbox-prompt` via `MANUALBOX_PROMPT_BIN` →
-     sibling binary next to `std::env::current_exe()` → sidecar triple name →
-     `PATH`.
+   - `manualbox` requires the exact sibling filename `manualbox-prompt`
+     (with `.exe` on Windows). Environment overrides, PATH lookup, symlinks
+     and prefix matches are excluded. This assumes the installed directory
+     and both executables are protected against replacement.
    - Linux (RPM/DEB/AppImage) and macOS (DMG) bundle `manualbox-prompt` as a
      Tauri `externalBin` via `src-tauri/tauri.bundle.conf.json` and
      `scripts/prepare_prompt_bin.py`.
@@ -81,21 +79,20 @@ demand by the main `manualbox` backend:
 
 ### Positive
 
-- Strong OS process isolation between the click prompt WebView and the
+- Strong OS process isolation between the approval dialog and the
   decrypted vault / filesystem daemon (analogous to `pinentry` or
   `ssh-askpass`).
-- `manualbox-prompt` cannot access vault keys, file contents, mount/unmount
-  commands, native file dialogs, or URL openers even if the WebView were
-  compromised.
+- The parent sends the helper only the request and response identifiers.
+  It exposes no vault keys, file contents or mount commands through this
+  protocol.
 - File paths never leak into OS process argument lists.
 - Prompt crashes or hangs cannot crash the mounted filesystem; unmounting
   cleanly terminates any open prompt.
 
 ### Negative
 
-- Spawning a fresh Tauri WebView process incurs a small startup delay
-  (~150–300 ms) on each uncached file access (mitigated by the 30-second
-  per-`(inode, pid)` cache).
+- Each uncached request starts a fresh helper process. Native dialogs
+  need separate checks for keyboard behavior and scope choices.
 - Packaging pipelines must ship and sign two binaries (`manualbox` and
   `manualbox-prompt`) on every target platform.
 
@@ -124,7 +121,6 @@ dependencies.
 
 - `src-tauri/capabilities/default.json`
 - `src-tauri/prompt-bin/Cargo.toml`
-- `src-tauri/prompt-bin/capabilities/prompt.json`
 - `src-tauri/prompt-bin/src/main.rs`
 - `src-tauri/src/prompt.rs`
 - `scripts/prepare_prompt_bin.py` & `src-tauri/tauri.bundle.conf.json`
