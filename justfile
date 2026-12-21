@@ -40,18 +40,9 @@ clean-dist:
 clean-rust:
     rm -rf src-tauri/target
 
-# Generate app icons from PNG source
+# Generate transparent app and tray icons from SVG sources
 icons:
-    #!/usr/bin/env bash
-    set -e
-    SRC="src/assets/icons/manualbox.png"
-    ICONS="src-tauri/icons"
-    convert -background transparent "$SRC" -resize 32x32 "PNG32:$ICONS/32x32.png"
-    convert -background transparent "$SRC" -resize 128x128 "PNG32:$ICONS/128x128.png"
-    convert -background transparent "$SRC" -resize 256x256 "PNG32:$ICONS/128x128@2x.png"
-    convert -background transparent "$SRC" -resize 512x512 "PNG32:$ICONS/icon.png"
-    convert -background transparent "$SRC" -define icon:auto-resize=256,128,64,48,32,16 "$ICONS/icon.ico"
-    echo "Icons generated in $ICONS/"
+    python3 scripts/generate_icons.py
 
 # Build RPM package using Docker
 build-rpm base_image="fedora:43":
