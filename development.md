@@ -61,6 +61,9 @@ Corepack without a pnpm shim, prefix pnpm commands with `corepack`.
    holds the form. [appStore](src/stores/appStore.js) invokes the chosen
    command, tracks per-vault busy state and refreshes from Rust. Credentials
    never belong in the persisted registry or activity events.
+   The store subscribes before fetching the first activity snapshot. Rust
+   assigns each entry an ID under the history lock. The store merges buffered
+   events and history by ID, keeping the latest 500 in insertion order.
 2. **Reserve and authenticate.** [commands/mount.rs](src-tauri/src/commands/mount.rs)
    resolves the ID through [AppState](src-tauri/src/state.rs). `run` checks
    out one session and leaves its slot reserved. `reserve` rejects overlapping

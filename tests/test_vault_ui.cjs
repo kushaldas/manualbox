@@ -31,7 +31,7 @@ after(async () => {
 
 // Runs inside a fresh browser page. Keep the fixture in the same camelCase
 // shape as get_app_info. In particular, mount commands don't return a path.
-function mockIpc() {
+function mockIpc(bootstrapLogs) {
   const handlers = {}
   const first = {
     id: 'personal',
@@ -55,7 +55,7 @@ function mockIpc() {
     version: 'test',
     platform: 'linux',
     prereqs: { available: true },
-    logs: [],
+    logs: bootstrapLogs || [],
     vaults: [first]
   }
   const foreignLock = {
@@ -65,7 +65,7 @@ function mockIpc() {
     startedAt: '09:42'
   }
   const calls = []
-  window.fixture = { info, calls, handlers }
+  window.fixture = { info, calls, handlers, delayRefresh: Boolean(bootstrapLogs) }
   window.__TAURI_INTERNALS__ = {
     transformCallback: (fn) => fn,
     invoke: async (command, args = {}) => {
@@ -149,7 +149,7 @@ function mockIpc() {
   }
 }
 
-async function openPage(t, width, height, route) {
+async function openPage(t, width, height, route, bootstrapLogs) {
   const page = await browser.newPage({ viewport: { width, height } })
   const errors = []
   page.on('pageerror', (err) => errors.push(err))
@@ -158,7 +158,7 @@ async function openPage(t, width, height, route) {
     assert.deepEqual(errors, [])
   })
   page.setDefaultTimeout(5000)
-  await page.addInitScript(mockIpc)
+  await page.addInitScript(mockIpc, bootstrapLogs)
   await page.goto(server.resolvedUrls.local[0] + route)
   const button = (name) => page.getByRole('button', { name, exact: true })
   const click = (name) => button(name).click()
@@ -173,6 +173,33 @@ async function openWorkspace(t, width = 1040, height = 680) {
   await button('Unmount').waitFor()
   return { page, button, click }
 }
+
+test('activity merges events before and after the initial snapshot exactly once', async (t) => {
+  const entry = { timestamp: '09:44', level: 'info', vaultId: 'personal', vaultName: 'Personal' }
+  const history = [
+    { ...entry, id: 1, message: 'Started' },
+    { ...entry, id: 2, message: 'Saved' }
+  ]
+  const { page } = await openPage(t, 1040, 680, '', history)
+  await page.waitForFunction(() => !!window.fixture.release)
+  await page.evaluate(() => {
+    const { info, handlers, release } = window.fixture
+    const saved = info.logs[1]
+    // Two distinct saves in the same second, only one in the snapshot.
+    handlers['log-entry']({ payload: saved })
+    handlers['log-entry']({ payload: { ...saved, id: 3 } })
+    release()
+  })
+  const messages = page.getByRole('log').locator('.log-line > span:last-child')
+  await messages.first().waitFor()
+  assert.deepEqual(await messages.allTextContents(), ['Started', 'Saved', 'Saved'])
+  await page.evaluate(() => {
+    const { info, handlers } = window.fixture
+    handlers['log-entry']({ payload: info.logs[0] })
+    handlers['log-entry']({ payload: { ...info.logs[0], id: 4, message: 'Finished' } })
+  })
+  assert.deepEqual(await messages.allTextContents(), ['Started', 'Saved', 'Saved', 'Finished'])
+})
 
 test('live settings, generated-key confirmation and removal at minimum size', async (t) => {
   const { page, button, click } = await openWorkspace(t, 840, 540)
@@ -269,9 +296,10 @@ test('stale path inspections, scoped takeover, dual mount and activity filtering
 
   await page.evaluate(() => {
     const { info, handlers } = window.fixture
-    for (const v of info.vaults) {
+    for (const [index, v] of info.vaults.entries()) {
       handlers['log-entry']({
         payload: {
+          id: index + 1,
           timestamp: '09:44',
           level: 'success',
           vaultId: v.id,

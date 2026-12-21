@@ -18,6 +18,8 @@ use tauri::{AppHandle, Emitter};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
+    // History and live events share this process-local sequence.
+    id: u64,
     timestamp: String,
     level: String,
     message: String,
@@ -126,7 +128,7 @@ impl AppState {
     /// Keep a live mount visible even if a different process removed or
     /// retargeted its registration since this instance started.
     pub fn vaults(&self) -> Result<Vec<VaultConfig>, String> {
-        let mut configs = self.registry(|r| Ok(r.vaults.clone()))?;
+        let mut configs = self.registry(|r| Ok(r.snapshot()?.vaults))?;
         for c in self
             .sessions
             .lock()
@@ -179,7 +181,7 @@ impl AppState {
         };
         let mut config = match pinned {
             Some(c) => Ok(c),
-            None => self.registry(|r| r.get(id)),
+            None => self.registry(|r| r.snapshot()?.get(id)),
         };
         let result = match &mut config {
             Ok(c) => op(c, &mut session),
@@ -235,20 +237,24 @@ impl AppState {
             .and_then(|s| s.mounted.as_ref())
             .map(|c| c.name.clone())
             .unwrap_or_else(|| c.name.clone());
-        let entry = LogEntry {
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            level: level.into(),
-            message: message.into(),
-            vault_id: c.id.clone(),
-            vault_name: name,
-        };
-        {
+        // Allocate IDs in insertion order. Emitting after releasing the
+        // mutex allows a snapshot to include an event still in transit.
+        let entry = {
             let mut logs = self.logs.lock().unwrap();
+            let entry = LogEntry {
+                id: logs.last().map_or(1, |last| last.id + 1),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                level: level.into(),
+                message: message.into(),
+                vault_id: c.id.clone(),
+                vault_name: name,
+            };
             logs.push(entry.clone());
             if logs.len() > 500 {
                 logs.remove(0);
             }
-        }
+            entry
+        };
         let _ = app.emit("log-entry", entry);
     }
 }
@@ -263,6 +269,56 @@ impl Default for AppState {
 mod tests {
     use super::*;
     use crate::backend::MountMode;
+
+    #[test]
+    fn external_registry_edits_refresh_unmounted_entries_and_preserve_pinned_mounts() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let path = root.join("vaults.json");
+        let load = || VaultRegistry::load_at(path.clone(), root).unwrap();
+        let mut other = load();
+        let mut config = other.vaults[0].clone();
+        config.mount_mode = MountMode::Directory;
+        config.mount_path = root.join("first").to_string_lossy().into();
+        config.trap_mutations = false;
+        other.update(config.clone()).unwrap();
+        let state = AppState::with_registry(Ok(load()));
+
+        config.mount_path = root.join("second").to_string_lossy().into();
+        other.update(config.clone()).unwrap();
+        assert_eq!(state.vaults().unwrap()[0].mount_path, config.mount_path);
+
+        // A mount must read edits made even after the last UI refresh.
+        config.trap_mutations = true;
+        config.default_ttl_secs = 75;
+        other.update(config.clone()).unwrap();
+        state
+            .with_session(&config.id, |current, _| {
+                assert!(current.trap_mutations);
+                assert_eq!(current.default_ttl_secs, 75);
+                assert_eq!(current.mount_path, config.mount_path);
+                Ok::<_, String>(())
+            })
+            .unwrap();
+
+        // Simulate the slot while a command has checked out the handle.
+        state.sessions.lock().unwrap().insert(
+            config.id.clone(),
+            Slot {
+                paths: Some(config.paths().unwrap()),
+                mounted: Some(config.clone()),
+                session: None,
+                busy: true,
+            },
+        );
+        other.remove(&config.id).unwrap();
+        assert_eq!(state.vaults().unwrap()[0].id, config.id);
+        state.sessions.lock().unwrap().clear();
+        assert!(state.vaults().unwrap().is_empty());
+        let removed: Result<(), String> =
+            state.with_session(&config.id, |_, _| panic!("removed vault resolved"));
+        assert!(removed.is_err());
+    }
 
     #[test]
     fn reservations_block_conflicts_and_release_on_failed_unlock() {

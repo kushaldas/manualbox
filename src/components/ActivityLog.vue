@@ -44,7 +44,7 @@ watch(
       <div v-if="!logs.length" class="log-empty">
         Mounts, saves and access requests will appear here.
       </div>
-      <div v-for="(entry, idx) in logs" :key="idx" class="log-line">
+      <div v-for="entry in logs" :key="entry.id" class="log-line">
         <time class="mono">{{ entry.timestamp }}</time>
         <span class="level" :class="entry.level" :aria-label="entry.level" role="img"></span>
         <strong :title="entry.vaultName">{{ entry.vaultName || 'ManualBox' }}</strong>

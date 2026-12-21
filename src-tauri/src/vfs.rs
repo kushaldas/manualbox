@@ -327,6 +327,12 @@ impl Vfs {
         Ok((self.revision, bytes))
     }
 
+    /// Identifies a freshly initialized tree, even when an older vault
+    /// that once held files would also have an empty root directory.
+    pub(crate) fn is_initial_tree(&self) -> bool {
+        self.next_ino == ROOT_INO + 1 && self.nodes.len() == 1 && self.orphans.is_empty()
+    }
+
     pub fn orphans(&self) -> &[Id] {
         &self.orphans
     }
@@ -649,6 +655,11 @@ impl Vfs {
     /// path for later prompts. The caller advances the revision on success.
     fn retire(&mut self, ino: u64) {
         if self.opened.contains_key(&ino) {
+            // Handles keep the inode alive, but its final directory entry
+            // is gone. This also applies to the destination of a rename.
+            let node = self.nodes.get_mut(&ino).expect("open inode must exist");
+            node.attr.nlink = 0;
+            node.attr.ctime = Timestamp::now();
             self.detached
                 .insert(ino, self.resolve_components(ino).unwrap_or_default());
         } else if let Some(Node {
@@ -1091,6 +1102,36 @@ mod tests {
         vfs.rmdir(ROOT_INO, "docs").unwrap();
         vfs.unlink(dir2.ino, "moved.txt").unwrap();
         vfs.rmdir(ROOT_INO, "archive").unwrap();
+    }
+
+    #[test]
+    fn open_handles_report_final_unlink_and_rename_replacement() {
+        for replace in [false, true] {
+            let mut vfs = Vfs::new(0, 0, false);
+            let ino = vfs
+                .create_file(ROOT_INO, "old", 0o600, 0, 0, [1; 16])
+                .unwrap()
+                .ino;
+            vfs.retain_open(ino).unwrap();
+            let past = Timestamp::from_system_time(UNIX_EPOCH);
+            vfs.nodes.get_mut(&ino).unwrap().attr.ctime = past;
+            if replace {
+                let new = vfs
+                    .create_file(ROOT_INO, "new", 0o600, 0, 0, [2; 16])
+                    .unwrap();
+                vfs.rename(ROOT_INO, "new", ROOT_INO, "old", true).unwrap();
+                let named = vfs.lookup(ROOT_INO, "old").unwrap();
+                assert_eq!(named.ino, new.ino);
+                assert_eq!(named.attr.nlink, 1);
+            } else {
+                vfs.unlink(ROOT_INO, "old").unwrap();
+            }
+            let detached = vfs.get_node(ino).unwrap();
+            assert_eq!(detached.attr.nlink, 0);
+            assert_ne!(detached.attr.ctime, past);
+            vfs.release_open(ino);
+            assert_eq!(vfs.get_node(ino), Err(VfsError::NotFound));
+        }
     }
 
     #[test]

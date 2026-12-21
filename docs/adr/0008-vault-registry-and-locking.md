@@ -33,6 +33,27 @@ registry file uses mode `0600` on Unix. Removing a registration only edits
 this list. A missing volume for a previously opened vault is an availability
 error and must never trigger automatic creation.
 
+Listing vaults and resolving an unmounted entry each read the persisted
+registry. This picks up a policy or mount target changed by another instance
+even between a refresh and an unlock. A read error stops the operation.
+Active mounts keep their pinned configuration until unmount so an external
+edit or removal cannot redirect a live handle or hide it from the tray.
+
+### First creation
+
+Under the sibling lock, stage the encrypted initial index in the parent
+directory. Recheck the target after deriving the key. Preserve a preexisting
+empty directory and publish `vault.mbx` without replacing any existing file.
+Create `blobs/` only after publishing the index.
+
+A crash before publication leaves the vault path missing or empty, so
+creation can be retried. A private encrypted temporary file may remain
+beside the vault. After publication the path is recognizable as MBX2.
+Unlock can finish creating `blobs/` only after authenticating the initial
+root-only tree, checking that no other inode has ever been allocated and
+excluding a pending save or unlinked blobs. Missing storage in a populated
+vault still requires recovery of the original files.
+
 ### Reserving paths
 
 Resolve existing ancestors and append any as-yet missing components. Compare
@@ -78,8 +99,10 @@ resolve conflicts before attempting a takeover.
 
 ## Verification
 
-Run the `registry::tests` and `vault_lock::tests` modules. They cover first
-use, persistence across competing editors, invalid registries, aliases,
+Run the `registry::tests`, `state::tests`, `migration::tests` and
+`vault_lock::tests` modules. They cover interruptions on both sides of
+initial index publication, first use, persistence across competing
+editors, invalid registries, aliases,
 nested paths, lock handoff across migration, process termination without
 destructors, takeover after a changed record and rejection of linked lock
 files. Drive-letter comparison also runs on Windows.

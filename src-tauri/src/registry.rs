@@ -273,6 +273,13 @@ impl VaultRegistry {
         Ok(registry)
     }
 
+    /// Reads the latest complete registry published by any instance.
+    /// Writers replace it atomically, so readers need no exclusive lock.
+    /// A failed read must never fall back to a cached approval policy.
+    pub(crate) fn snapshot(&self) -> Result<Self, String> {
+        Self::read(&self.path)
+    }
+
     fn save(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         atomic_write_file(&self.path, &bytes).map_err(|e| format!("Cannot save registry: {e}"))
@@ -282,7 +289,7 @@ impl VaultRegistry {
     /// each other's edits. Publish in memory only after durable replacement.
     fn edit<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         let _lock = SiblingLock::acquire(&self.path).map_err(|e| e.to_string())?;
-        let mut next = Self::read(&self.path)?;
+        let mut next = self.snapshot()?;
         let result = f(&mut next)?;
         next.save()?;
         *self = next;

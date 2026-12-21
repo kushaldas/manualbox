@@ -1,4 +1,4 @@
-//! MBX1 compatibility and restartable installation. See ADR 0009.
+//! Restartable vault creation and MBX1 installation. See ADRs 0008 and 0009.
 //! Callers hold the sibling lock throughout installation and until they have
 //! acquired the directory lock for the resulting MBX2 vault.
 
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::is_case_insensitive_platform,
-    blob_store::{check_dir, BlobStore},
+    blob_store::{check_dir, private_dir, BlobStore},
     crypto::{
         atomic_write_file, bounded_read, hex_id, random_id, sync_dir, Id, Mbx2Key, VaultKey, CHUNK,
         MAX_INDEX,
@@ -24,6 +24,41 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Publishes the initial authenticated index as the creation commit point.
+///
+/// The caller holds the sibling lock. Stage outside the target so a crash
+/// before publication leaves it missing or empty. Recheck after the KDF
+/// and never replace a competing index. An existing empty directory keeps
+/// its identity and permissions.
+pub(crate) fn install_initial_index(dir: &Path, index: &[u8]) -> io::Result<()> {
+    let parent = dir
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing vault parent"))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".manualbox-create-")
+        .tempfile_in(parent)?;
+    temp.write_all(index)?;
+    temp.as_file().sync_all()?;
+    match crate::crypto::inspect(dir)?.status {
+        "missing" => private_dir(dir)?,
+        "emptyDirectory" => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Vault location is no longer empty.",
+            ))
+        }
+    }
+    #[cfg(test)]
+    if std::env::var_os("MANUALBOX_TEST_CRASH_BEFORE_INDEX").is_some() {
+        std::process::exit(42);
+    }
+    temp.persist_noclobber(dir.join("vault.mbx"))
+        .map_err(|e| e.error)?;
+    sync_dir(dir)?;
+    sync_dir(parent)
+}
+
 /// Unlock first, then replay any authenticated save batch before exposing the
 /// index. Structural checks are eager. Ordinary reads authenticate the chunks.
 pub fn load_mbx2(dir: &Path, secret: &str) -> std::result::Result<(Mbx2Key, Vfs, Vec<u8>), String> {
@@ -32,9 +67,20 @@ pub fn load_mbx2(dir: &Path, secret: &str) -> std::result::Result<(Mbx2Key, Vfs,
 
 fn open_vault(dir: &Path, secret: &str) -> Result<(Mbx2Key, Vfs, Vec<u8>)> {
     check_dir(dir)?;
-    check_dir(&dir.join("blobs"))?;
     let mut index = bounded_read(&dir.join("vault.mbx"), MAX_INDEX)?;
     let (key, mut plain) = Mbx2Key::unlock(&index, secret)?;
+    let blobs = dir.join("blobs");
+    if file_type(&blobs)?.is_none() {
+        // A crash immediately after publication can leave only the index.
+        // Never reconstruct missing storage for a previously populated vault.
+        let tree = Vfs::from_snapshot_bytes(&plain, is_case_insensitive_platform())?;
+        if !tree.is_initial_tree() || file_type(&dir.join("pending.mbx"))?.is_some() {
+            return Err("Missing blob directory. Check that the entire vault is available.".into());
+        }
+        private_dir(&blobs)?;
+        sync_dir(dir)?;
+    }
+    check_dir(&blobs)?;
     let store = BlobStore::new(dir, key.clone())?;
     if let Some(recovered) = store.recover(&index)? {
         plain = key.decrypt_index(&recovered)?;
@@ -478,6 +524,84 @@ mod tests {
     const RAW: &[u8] = include_bytes!("../tests/fixtures/raw.mbx1");
     const PASS: &[u8] = include_bytes!("../tests/fixtures/pass.mbx1");
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn restart_on_both_sides_of_initial_index_publication() {
+        const CHILD_PATH: &str = "MANUALBOX_TEST_CREATE";
+        const BEFORE: &str = "MANUALBOX_TEST_CRASH_BEFORE_INDEX";
+        let key = Mbx2Key::new(VaultKey::from_raw_key_str(KEY).unwrap()).unwrap();
+        let tree = Vfs::new(0, 0, false);
+        let index = key.encrypt(&tree.snapshot_bytes().unwrap().1).unwrap();
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            let _guard = SiblingLock::acquire(&path).unwrap();
+            install_initial_index(&path, &index).unwrap();
+            // Simulate process death before creating blobs/ or taking vault.lock.
+            std::process::exit(43);
+        }
+
+        for existing in [false, true] {
+            for before in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("vault");
+                if existing {
+                    fs::create_dir(&path).unwrap();
+                }
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "migration::tests::restart_on_both_sides_of_initial_index_publication",
+                    ])
+                    .env(CHILD_PATH, &path);
+                if before {
+                    child.env(BEFORE, "1");
+                }
+                let status = child.status().unwrap();
+                assert_eq!(status.code(), Some(if before { 42 } else { 43 }));
+                let _guard = SiblingLock::acquire(&path).unwrap();
+                if before {
+                    assert_eq!(inspect(&path).unwrap().status, "emptyDirectory");
+                    install_initial_index(&path, &index).unwrap();
+                }
+                assert_eq!(inspect(&path).unwrap().status, "mbx2");
+                assert!(install_initial_index(&path, &index).is_err());
+                assert!(load_mbx2(&path, "wrong").is_err());
+                assert!(!path.join("blobs").exists());
+                let (_, opened, _) = load_mbx2(&path, KEY).unwrap();
+                assert!(opened.is_initial_tree());
+                assert!(path.join("blobs").is_dir());
+            }
+        }
+    }
+
+    #[test]
+    fn initialization_preserves_foreign_files_and_refuses_missing_storage() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("vault");
+        let _guard = SiblingLock::acquire(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let foreign = path.join("keep");
+        fs::write(&foreign, b"unrelated").unwrap();
+        let key = Mbx2Key::new(VaultKey::from_raw_key_str(KEY).unwrap()).unwrap();
+        let mut tree = Vfs::new(0, 0, false);
+        let initial = key.encrypt(&tree.snapshot_bytes().unwrap().1).unwrap();
+        assert!(install_initial_index(&path, &initial).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+        assert!(!path.join("vault.mbx").exists());
+        fs::remove_file(foreign).unwrap();
+        install_initial_index(&path, &initial).unwrap();
+        fs::write(path.join("pending.mbx"), b"incomplete").unwrap();
+        assert!(load_mbx2(&path, KEY).is_err());
+        assert!(!path.join("blobs").exists());
+        fs::remove_file(path.join("pending.mbx")).unwrap();
+        tree.create_file(crate::vfs::ROOT_INO, "old", 0o600, 0, 0, [1; 16])
+            .unwrap();
+        let populated = key.encrypt(&tree.snapshot_bytes().unwrap().1).unwrap();
+        fs::write(path.join("vault.mbx"), populated).unwrap();
+        assert!(load_mbx2(&path, KEY).is_err());
+        assert!(!path.join("blobs").exists());
+    }
 
     fn check_fixture(path: &Path, secret: &str) {
         let (key, vfs, _) = load_mbx2(path, secret).unwrap();

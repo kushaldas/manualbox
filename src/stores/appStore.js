@@ -23,15 +23,23 @@ export const useAppStore = defineStore('app', () => {
   const availableDrives = ref([])
   let latestRequest = 0
 
+  // The log array buffers events while the first get_app_info is in flight.
+  // A snapshot can overlap those events, and concurrent emitters can
+  // deliver an older entry late. Use Rust's insertion order in both cases.
+  function mergeLogs(entries) {
+    const byId = new Map(logs.value.map((entry) => [entry.id, entry]))
+    for (const entry of entries) byId.set(entry.id, entry)
+    logs.value = [...byId.values()].sort((a, b) => a.id - b.id).slice(-500)
+  }
+
   async function refresh() {
     // Events, tray commands and form submissions can cause overlapping refreshes.
     const request = ++latestRequest
     try {
       const result = await invoke('get_app_info')
       if (request !== latestRequest) return
-      // Once subscribed, an older snapshot must not overwrite live log events.
       const { logs: history, availableDrives: drives, ...snapshot } = result
-      if (!info.value) logs.value = history
+      if (!info.value) mergeLogs(history)
       info.value = snapshot
       availableDrives.value = drives
       if (!selectedVault.value) selectedVaultId.value = vaults.value[0]?.id ?? null
@@ -47,6 +55,11 @@ export const useAppStore = defineStore('app', () => {
     try {
       unlisten.push(
         await listen('log-entry', ({ payload }) => {
+          const last = logs.value.at(-1)
+          if (last && payload.id <= last.id) {
+            mergeLogs([payload])
+            return
+          }
           logs.value.push(payload)
           if (logs.value.length > 500) logs.value.shift()
         })

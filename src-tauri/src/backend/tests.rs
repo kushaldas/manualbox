@@ -213,8 +213,10 @@ fn live_expiry_on_open_file() {
     assert!(handle.read_exact(&mut buf).is_err());
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         volume.deny(None);
         fs::remove_file(&path).unwrap();
+        assert_eq!(handle.metadata().unwrap().nlink(), 0);
         volume.saver.flush_now().unwrap();
         handle.rewind().unwrap();
         handle.read_exact(&mut buf).unwrap();

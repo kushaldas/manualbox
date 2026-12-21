@@ -259,19 +259,10 @@ fn unlock(
         let key = Mbx2Key::new(credential(mode, secret)?)?;
         let (uid, gid) = backend::current_uid_gid();
         let vfs = Vfs::new(uid, gid, backend::is_case_insensitive_platform());
-        if status == "missing" {
-            private_dir(dir)?;
-        }
         let bytes = key.encrypt(&vfs.snapshot_bytes().map_err(|e| e.to_string())?.1)?;
-        // Creation must never replace a file that appeared during the KDF.
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        std::io::Write::write_all(&mut temp, &bytes)?;
-        temp.as_file().sync_all()?;
+        migration::install_initial_index(dir, &bytes)?;
         private_dir(&dir.join("blobs"))?;
-        temp.persist_noclobber(dir.join("vault.mbx"))
-            .map_err(|e| e.error)?;
         crypto::sync_dir(dir)?;
-        crypto::sync_dir(parent)?;
         let mut lock = VaultLock::acquire(dir, false)?;
         lock.confirm()?;
         return Ok((key, vfs, bytes, lock));

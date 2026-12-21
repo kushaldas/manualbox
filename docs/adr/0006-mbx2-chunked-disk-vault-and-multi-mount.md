@@ -92,8 +92,10 @@ not deadlines for completing disk I/O.
    Set final lengths, validate headers, sync blobs and new directory entries,
    then atomically replace and sync the index.
 4. Remove only explicitly retired blobs. Unlink and replacement retain an
-   inode while a handle is open. An authenticated list permits reclamation
-   after a restart, when those handles no longer exist.
+   inode while a handle is open. Removing the final name sets its link
+   count to zero and updates its change time immediately. An authenticated
+   list permits reclamation after a restart, when those handles no longer
+   exist.
 5. Remove the journal, sync the directory, then discard scratch files.
    Acknowledge the saved revision only after the commit succeeds.
 
