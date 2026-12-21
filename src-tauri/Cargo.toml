@@ -1,0 +1,59 @@
+[workspace]
+members = [".", "prompt-bin"]
+resolver = "2"
+
+[package]
+name = "manualbox"
+version = "0.3.0"
+description = "Encrypted userspace filesystem with per-access user approval"
+authors = ["Kushal Das <mail@kushaldas.in>"]
+license = "GPL-3.0-or-later"
+edition = "2021"
+
+[lib]
+name = "manualbox_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload"] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+base64 = "0.22"
+postcard = { version = "1", features = ["use-std"] }
+zeroize = { version = "1", features = ["derive"] }
+dirs = "6"
+tempfile = "3"
+thiserror = "2"
+log = "0.4"
+chrono = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+fuser = "0.23"
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload", "system"] }
+winfsp-sys = "0.12"
+widestring = "1"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }

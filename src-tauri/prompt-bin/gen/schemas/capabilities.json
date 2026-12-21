@@ -1,0 +1,1 @@
+{"prompt":{"identifier":"prompt","description":"Maximally restricted capability for the isolated ManualBox access prompt binary","local":true,"windows":["prompt"],"permissions":["core:default"]}}

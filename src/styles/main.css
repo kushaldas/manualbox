@@ -1,0 +1,70 @@
+:root {
+  /* Brand Colors (aligned with Tugpgp) */
+  --color-primary: #136FD9;
+  --color-primary-hover: #0B5AB5;
+  --color-primary-active: #084894;
+  --color-orange: #BF5600;
+  --color-orange-hover: #A64A00;
+  --color-orange-active: #8F3F00;
+
+  /* Semantic Colors */
+  --color-error: #D30000;
+  --color-error-hover: #AD0000;
+  --color-warning: #B45309;
+  --color-warning-bg: #FEF3C7;
+  --color-warning-border: #F59E0B;
+  --color-success: #2E7D32;
+  --color-success-hover: #256628;
+  --color-success-bg: #E8F5E9;
+  --color-border: #D0D7DE;
+
+  /* Neutral Colors */
+  --color-bg: #F7F9FC;
+  --color-surface: #FFFFFF;
+  --color-text: #213547;
+  --color-text-light: #5A6B7C;
+
+  /* Radii & Typography */
+  --button-radius: 6px;
+  --input-radius: 6px;
+  --card-radius: 10px;
+  --font-size-large: 22px;
+  --font-size-normal: 15px;
+  --font-size-small: 13px;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: var(--font-size-normal);
+  color: var(--color-text);
+  background-color: var(--color-bg);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+}
+
+input, select, textarea, button {
+  font-family: inherit;
+  font-size: var(--font-size-normal);
+}
+
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(19, 111, 217, 0.16);
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+}

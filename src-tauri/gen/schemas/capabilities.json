@@ -1,0 +1,1 @@
+{"main":{"identifier":"main","description":"Capabilities for the ManualBox main control window only","local":true,"windows":["main"],"permissions":["core:default","opener:default","dialog:default","notification:default","core:window:allow-close","core:window:allow-destroy","core:window:allow-hide","core:window:allow-show","core:window:allow-set-focus"]}}
