@@ -51,6 +51,7 @@ icons:
     convert -background transparent "$SRC" -resize 256x256 "PNG32:$ICONS/128x128@2x.png"
     convert -background transparent "$SRC" -resize 512x512 "PNG32:$ICONS/icon.png"
     convert -background transparent "$SRC" -define icon:auto-resize=256,128,64,48,32,16 "$ICONS/icon.ico"
+    python3 scripts/generate_icons.py --icns-from-png "$SRC"
     echo "Icons generated in $ICONS/"
 
 # Build RPM package using Docker
